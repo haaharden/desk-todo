@@ -1,0 +1,48 @@
+# DeskTodo 后端（Rust / Tauri 2）
+# 负责：窗口效果（透明、置顶、鼠标穿透）、托盘、全局快捷键、开机自启、数据文件读写。
+# 待办的业务逻辑都在前端 src/ 里，这里只提供"平台能力"。
+
+[package]
+name = "desk-todo"
+version = "0.1.0"
+description = "常驻桌面的半透明待办清单"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# Tauri 本体；tray-icon 用于系统托盘图标
+tauri = { version = "2", features = ["tray-icon"] }
+# 全局快捷键（切换编辑模式、快速添加）
+tauri-plugin-global-shortcut = "2"
+# 保证只运行一个实例，避免两个进程同时写 data.json
+tauri-plugin-single-instance = "2"
+# JSON 序列化
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 备份文件名里的时间戳
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Windows 通知（提醒）
+tauri-winrt-notification = "0.8"
+# 写注册表 Run 项实现开机自启
+winreg = "0.55"
+# Win32 API：读取鼠标位置和按键状态（"按住 Ctrl 悬停唤醒"）、设置通知身份（AppUserModelID）
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# GitHub 私有仓库双向同步（轻量 HTTP + Base64）
+ureq = { version = "2", features = ["json"] }
+base64 = "0.22"
+
+# 发布版尽量减小体积
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+

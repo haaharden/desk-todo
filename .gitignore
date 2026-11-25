@@ -1,0 +1,14 @@
+# 依赖和编译产物
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# 发布输出
+release/
+
+# 一次性脚本、日志等临时文件
+.tmp/
+
+# 本地运行时生成的数据
+desk-todo-data/

@@ -1,0 +1,269 @@
+<!doctype html>
+<!--
+  DeskTodo 主界面（Obsidian Dial / Fine Vellum 桌面伴侣版）。
+  - body.mode-passive（穿透，平时） / body.mode-active（编辑） / body.pinned（锁定编辑）
+  - 100% 保留透明窗口与 4 项独立不透明度控制
+  - 逻辑与小米手机 Phone ToDo 1:1 对齐（默认定时提醒、今日/往日遗留双区、已提醒原位标红、全字段 GitHub 同步）
+-->
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DeskTodo</title>
+  </head>
+  <body class="mode-passive">
+    <!-- 主面板 -->
+    <div id="panel" class="panel">
+      <!-- 单行顶部栏：左侧 今日/全部 页签，中间空白拖动窗口，右侧编辑态工具按钮 -->
+      <header class="header scope-bar" data-tauri-drag-region>
+        <div class="scope-tabs">
+          <button id="tab-today" class="scope-tab active" type="button">
+            <span>今日</span>
+            <span id="tab-today-count" class="scope-count">0</span>
+          </button>
+          <button id="tab-all" class="scope-tab" type="button">
+            <span>全部</span>
+            <span id="tab-all-count" class="scope-count">0</span>
+          </button>
+        </div>
+        <div class="header-drag-spacer" data-tauri-drag-region></div>
+        <div class="actions active-only">
+          <button id="btn-sync" class="icon-btn hidden" title="立即与 GitHub 同步"></button>
+          <button id="btn-new-detail" class="icon-btn" title="新建待办（完整定时与选项）"></button>
+          <button id="btn-pin" class="icon-btn" title="锁定编辑模式"></button>
+          <button id="btn-settings" class="icon-btn" title="设置"></button>
+          <button id="btn-hide" class="icon-btn" title="隐藏（可从托盘图标恢复）"></button>
+        </div>
+      </header>
+
+      <!-- 快捷添加（编辑态显示）：默认附带定时提醒胶囊，免点开关 -->
+      <form id="add-form" class="add-row active-only">
+        <input id="new-todo" type="text" placeholder="写下待办，回车确认" maxlength="500" autocomplete="off" />
+        <button id="quick-time-pill" class="time-pill" type="button" title="点击切换默认提醒时间"></button>
+      </form>
+
+      <!-- 主列表区（可滚动） -->
+      <div class="scroll">
+        <div id="list-root"></div>
+
+        <!-- 已完成（仅在「全部」视图的编辑模式下显示） -->
+        <section id="done-section" class="done-section active-only hidden">
+          <div class="done-header">
+            <button id="done-toggle" class="link-btn" type="button"></button>
+            <button id="clear-done" class="link-btn" type="button">清空</button>
+          </div>
+          <ul id="done-list" class="list paper-sheet dim"></ul>
+        </section>
+      </div>
+
+      <!-- 右下角：拖动调整大小 -->
+      <div id="resize-grip" class="resize-grip active-only" title="拖动调整大小"></div>
+    </div>
+
+    <!-- 新建 / 编辑待办面板（默认开启定时提醒，无需开关） -->
+    <div id="editor" class="overlay hidden">
+      <div class="overlay-header">
+        <span id="editor-title" class="title">编辑待办</span>
+        <button id="editor-close" class="icon-btn" title="关闭（Esc）" type="button"></button>
+      </div>
+
+      <div class="overlay-body">
+        <label class="row stack">
+          <input id="e-text" class="field field-lg" type="text" maxlength="500" placeholder="写下要做的事…" />
+        </label>
+
+        <label class="row inline">
+          <span>分类</span>
+          <select id="e-cat"></select>
+        </label>
+
+        <div class="section-head">
+          <div class="section-head-left">
+            <span id="e-rem-title" class="group-title-inline">定时提醒</span>
+            <span id="e-rem-summary" class="rem-live-summary"></span>
+          </div>
+          <button id="e-rem-toggle" class="link-btn accent" type="button">不提醒</button>
+        </div>
+
+        <div id="e-rem-fields" class="rem-fields">
+          <div id="e-presets" class="chip-row">
+            <button class="chip" type="button" data-preset="10m">+10分</button>
+            <button class="chip" type="button" data-preset="30m">+30分</button>
+            <button class="chip" type="button" data-preset="1h">+1小时</button>
+            <button class="chip" type="button" data-preset="tonight">今晚20:00</button>
+            <button class="chip" type="button" data-preset="tomorrow">明早09:00</button>
+          </div>
+
+          <div class="datetime-grid">
+            <input id="e-date" class="field" type="date" title="点击可展开选择年/月/日" />
+            <input id="e-time" class="field" type="time" />
+          </div>
+
+          <div id="e-repeat-chips" class="chip-row">
+            <button class="chip" type="button" data-repeat="none">不重复</button>
+            <button class="chip" type="button" data-repeat="daily">每天</button>
+            <button class="chip" type="button" data-repeat="weekly">每周</button>
+            <button class="chip" type="button" data-repeat="monthly">每月</button>
+            <button class="chip" type="button" data-repeat="yearly">每年</button>
+          </div>
+
+          <label id="e-interval-row" class="row inline hidden">
+            <span>重复间隔</span>
+            <span class="interval">每 <input id="e-interval" class="field num" type="number" min="1" max="99" /> <span id="e-interval-unit"></span></span>
+          </label>
+
+          <div id="e-weekdays-row" class="row stack hidden">
+            <div id="e-weekdays" class="weekdays"></div>
+          </div>
+
+          <label class="row inline">
+            <span class="muted">时区</span>
+            <select id="e-tz"></select>
+          </label>
+
+          <p id="e-preview" class="hint preview"></p>
+        </div>
+
+        <div class="chip-row options-row">
+          <button id="e-strong-alert" class="chip" type="button">闹钟级强提醒（手机）</button>
+          <button id="e-pinned" class="chip" type="button">置顶</button>
+        </div>
+
+        <div class="row inline footer">
+          <span class="btn-group">
+            <button id="e-delete" class="text-btn danger" type="button">删除待办</button>
+            <button id="e-end-repeat" class="text-btn hidden" type="button">结束重复</button>
+          </span>
+          <span class="btn-group">
+            <button id="e-cancel" class="text-btn" type="button">取消</button>
+            <button id="e-save" class="text-btn primary" type="button">保存</button>
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 设置面板 -->
+    <div id="settings" class="overlay hidden">
+      <div class="overlay-header">
+        <span class="title">设置</span>
+        <button id="settings-close" class="icon-btn" title="关闭（Esc）" type="button"></button>
+      </div>
+
+      <div class="overlay-body">
+        <div class="group-title">透明与外观</div>
+        <label class="row">
+          <span>平时背景不透明度</span>
+          <span class="value" id="v-passive-opacity"></span>
+          <input id="s-passive-opacity" type="range" min="0" max="100" step="1" />
+        </label>
+        <label class="row">
+          <span>平时文字不透明度</span>
+          <span class="value" id="v-passive-text-opacity"></span>
+          <input id="s-passive-text-opacity" type="range" min="0" max="100" step="1" />
+        </label>
+        <label class="row">
+          <span>编辑时背景不透明度</span>
+          <span class="value" id="v-active-opacity"></span>
+          <input id="s-active-opacity" type="range" min="0" max="100" step="1" />
+        </label>
+        <label class="row">
+          <span>编辑时文字不透明度</span>
+          <span class="value" id="v-active-text-opacity"></span>
+          <input id="s-active-text-opacity" type="range" min="10" max="100" step="1" />
+        </label>
+        <label class="row">
+          <span>字体大小</span>
+          <span class="value" id="v-font-size"></span>
+          <input id="s-font-size" type="range" min="8" max="40" step="1" />
+        </label>
+        <p class="hint">平时文字设为 0% 时，窗口平时完全隐形，按住唤醒键悬停才会浮现。</p>
+        <label class="row inline">
+          <span>主题</span>
+          <select id="s-theme">
+            <option value="dark">曜石暗色</option>
+            <option value="light">矿石纸白</option>
+          </select>
+        </label>
+
+        <div class="group-title">穿透与唤醒</div>
+        <label class="row inline">
+          <span>悬停唤醒</span>
+          <select id="s-wake-key">
+            <option value="ctrl">按住 Ctrl</option>
+            <option value="alt">按住 Alt</option>
+            <option value="shift">按住 Shift</option>
+            <option value="none">关闭</option>
+          </select>
+        </label>
+        <p class="hint">鼠标移到待办上并按住该键，即可点击操作；移开后自动恢复鼠标穿透。</p>
+        <div class="row inline">
+          <span>切换编辑模式</span>
+          <span class="hotkey-box">
+            <input id="s-hotkey-toggle" class="hotkey" type="text" readonly />
+            <button id="s-hotkey-toggle-clear" class="icon-btn small" title="清除" type="button"></button>
+          </span>
+        </div>
+        <div class="row inline">
+          <span>快速添加</span>
+          <span class="hotkey-box">
+            <input id="s-hotkey-quick" class="hotkey" type="text" readonly />
+            <button id="s-hotkey-quick-clear" class="icon-btn small" title="清除" type="button"></button>
+          </span>
+        </div>
+        <p class="hint">点击快捷键框后按下新的组合键（需包含 Ctrl / Alt / Win），Esc 取消。</p>
+
+        <div class="group-title">提醒</div>
+        <label class="row inline">
+          <span>默认时区</span>
+          <select id="s-tz"></select>
+        </label>
+        <p class="hint">新建待办默认按此定时，到点弹出 Windows 通知并保持标红直至勾选。</p>
+        <div class="row inline">
+          <span>通知测试</span>
+          <button id="s-test-notify" class="text-btn" type="button">发送测试通知</button>
+        </div>
+
+        <div class="group-title">GitHub 私有仓库同步（Phone ToDo）</div>
+        <label class="row stack">
+          <span>私有仓库 (owner/repo)</span>
+          <input id="s-gh-repo" class="field" type="text" placeholder="haaharden/todo-sync" />
+        </label>
+        <label class="row stack">
+          <span>GitHub Token (PAT)</span>
+          <input id="s-gh-token" class="field" type="password" placeholder="github_pat_... 或 ghp_..." />
+        </label>
+        <div class="row inline">
+          <span id="s-gh-status" class="muted">未连接</span>
+          <span class="btn-group">
+            <button id="s-gh-connect" class="text-btn primary" type="button">连接并同步</button>
+            <button id="s-gh-sync" class="text-btn" type="button">同步</button>
+            <button id="s-gh-disconnect" class="text-btn danger" type="button">断开</button>
+          </span>
+        </div>
+        <p class="hint">读写仓库中的 sync-data.json，与小米手机 Phone ToDo 双向同步，每次同步自带历史版本。</p>
+
+        <div class="group-title">其他</div>
+        <label class="row inline">
+          <span>开机自启</span>
+          <input id="s-autostart" type="checkbox" />
+        </label>
+        <div class="row">
+          <span>数据文件夹</span>
+          <div class="path-row">
+            <code id="s-data-dir" class="path"></code>
+            <button id="s-open-dir" class="text-btn" type="button">打开</button>
+          </div>
+        </div>
+        <div class="row inline footer">
+          <span id="s-version" class="muted"></span>
+          <button id="s-quit" class="text-btn danger" type="button">退出程序</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 提示条 -->
+    <div id="toast" class="toast"></div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- DeskTodo 图标源文件：蓝色圆角方块 + 白色对勾 + 两条横线。改完后运行 npx tauri icon assets/icon.svg 重新生成 -->
+  <rect x="32" y="32" width="448" height="448" rx="104" fill="#4f8cff"/>
+  <path d="M120 178l40 40 76-84" fill="none" stroke="#fff" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M290 178h104" stroke="#fff" stroke-width="40" stroke-linecap="round"/>
+  <circle cx="160" cy="338" r="34" fill="none" stroke="#fff" stroke-width="32"/>
+  <path d="M250 338h144" stroke="#fff" stroke-width="40" stroke-linecap="round" opacity="0.75"/>
+</svg>
