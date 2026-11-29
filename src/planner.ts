@@ -188,14 +188,16 @@ export function matchesDayView(todo: Todo, targetDay: string, now = Date.now()):
   const today = todayDayKey(now);
   if (targetDay === today && !todo.done && isPastCarryover(todo, now)) return false;
 
-  if (todo.planScope === "day" && todo.planTarget === targetDay) return true;
   if (todo.reminder) {
     const remDay = localDayKeyOfMs(displayEpochMs(todo.reminder));
     if (remDay === targetDay) return true;
     if (targetDay === today && !todo.done && isFiredOrOverdue(todo.reminder, now)) return true;
+    if (todo.done && todo.doneAt != null && localDayKeyOfMs(todo.doneAt) === targetDay) return true;
+    return false;
   }
-  if (targetDay === today && !todo.done && todo.pinned && todo.planScope !== "backlog") return true;
-  if (!todo.planScope && !todo.reminder) {
+  if (todo.planScope === "day" && todo.planTarget === targetDay) return true;
+  if (targetDay === today && !todo.done && todo.pinned && !todo.planScope) return true;
+  if (!todo.planScope) {
     if (localDayKeyOfMs(todo.createdAt) === targetDay) return true;
   }
   return false;
@@ -205,9 +207,11 @@ export function matchesDayView(todo: Todo, targetDay: string, now = Date.now()):
 export function matchesWeekView(todo: Todo, targetWeek: string): boolean {
   if (todo.deletedAt != null) return false;
   if (todo.planScope === "week" && todo.planTarget === targetWeek) return true;
+  if (todo.reminder) {
+    return weekKeyOfDay(localDayKeyOfMs(displayEpochMs(todo.reminder))) === targetWeek;
+  }
   if (todo.planScope === "day" && todo.planTarget && weekKeyOfDay(todo.planTarget) === targetWeek) return true;
-  if (todo.reminder && weekKeyOfDay(localDayKeyOfMs(displayEpochMs(todo.reminder))) === targetWeek) return true;
-  if (!todo.planScope && !todo.reminder && weekKeyOfDay(localDayKeyOfMs(todo.createdAt)) === targetWeek) return true;
+  if (!todo.planScope && weekKeyOfDay(localDayKeyOfMs(todo.createdAt)) === targetWeek) return true;
   return false;
 }
 
@@ -216,9 +220,11 @@ export function matchesMonthView(todo: Todo, targetMonth: string): boolean {
   if (todo.deletedAt != null) return false;
   if (todo.planScope === "month" && todo.planTarget === targetMonth) return true;
   if (todo.planScope === "week" && todo.planTarget && monthKeyOfWeek(todo.planTarget) === targetMonth) return true;
+  if (todo.reminder) {
+    return monthKeyOfDay(localDayKeyOfMs(displayEpochMs(todo.reminder))) === targetMonth;
+  }
   if (todo.planScope === "day" && todo.planTarget && monthKeyOfDay(todo.planTarget) === targetMonth) return true;
-  if (todo.reminder && monthKeyOfDay(localDayKeyOfMs(displayEpochMs(todo.reminder))) === targetMonth) return true;
-  if (!todo.planScope && !todo.reminder && monthKeyOfDay(localDayKeyOfMs(todo.createdAt)) === targetMonth) return true;
+  if (!todo.planScope && monthKeyOfDay(localDayKeyOfMs(todo.createdAt)) === targetMonth) return true;
   return false;
 }
 
