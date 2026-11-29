@@ -10,8 +10,10 @@ import type {
   GithubConnectResult,
   GithubSyncResult,
   ModeInfo,
+  ReleaseUpdateInfo,
   Settings,
   TodoData,
+  UpdateProgress,
 } from "./types";
 
 /** 后端命令 */
@@ -24,12 +26,12 @@ export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
   /** 更新设置（失败时 Promise 会 reject，错误信息是字符串） */
   updateSettings: (settings: Settings) => invoke<Settings>("update_settings", { settings }),
-  /** 读取当前窗口模式 */
+  /** 读取当前窗口状态 */
   getMode: () => invoke<ModeInfo>("get_mode"),
-  /** 锁定 / 解除锁定编辑模式 */
+  /** 固定 / 取消固定窗口（固定后点击外部不自动收起） */
   setPinned: (pinned: boolean) => invoke<void>("set_pinned", { pinned }),
-  /** 通知后端"正在输入 / 设置面板打开"，期间保持编辑模式 */
-  setHold: (hold: boolean) => invoke<void>("set_hold", { hold }),
+  /** 通知后端"打开了编辑/设置/确认框"，期间失焦不自动收起 */
+  setBlurLock: (locked: boolean) => invoke<void>("set_blur_lock", { locked }),
   /** 取走启动警告 */
   takeWarnings: () => invoke<string[]>("take_warnings"),
   /** 通知后端：前端已启动完成、开始监听事件（提醒从此刻开始触发） */
@@ -51,13 +53,22 @@ export const api = {
   githubSyncNow: () => invoke<GithubSyncResult>("github_sync_now"),
   /** 断开 GitHub 私有仓库同步 */
   githubSyncDisconnect: () => invoke<Settings>("github_sync_disconnect"),
+  /** 检查 GitHub Releases 最新版本 */
+  checkUpdate: (repo?: string) => invoke<ReleaseUpdateInfo>("check_update", { repo: repo || null }),
+  /** 下载并热替换更新到新版本（完成后自动重启） */
+  installUpdate: (downloadUrl: string, expectedSize: number) =>
+    invoke<void>("install_update", { downloadUrl, expectedSize }),
+  /** 用默认浏览器打开外部链接 */
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 };
 
 /** 后端推送的事件 */
 export const events = {
-  /** 窗口模式变化 */
+  /** 窗口状态变化（pinned） */
   onModeChanged: (cb: (mode: ModeInfo) => void): Promise<UnlistenFn> =>
     listen<ModeInfo>("mode-changed", (e) => cb(e.payload)),
+  /** 面板被呼出显示 */
+  onPanelShown: (cb: () => void): Promise<UnlistenFn> => listen("panel-shown", () => cb()),
   /** 快速添加（快捷键 / 托盘触发） */
   onQuickAdd: (cb: () => void): Promise<UnlistenFn> => listen("quick-add", () => cb()),
   /** 打开设置面板（托盘触发） */
@@ -71,6 +82,9 @@ export const events = {
   /** 某条提醒已触发（后端已弹出 Windows 通知） */
   onReminderFired: (cb: (r: FiredReminder) => void): Promise<UnlistenFn> =>
     listen<FiredReminder>("reminder-fired", (e) => cb(e.payload)),
+  /** 热更新下载进度 */
+  onUpdateProgress: (cb: (p: UpdateProgress) => void): Promise<UnlistenFn> =>
+    listen<UpdateProgress>("update-progress", (e) => cb(e.payload)),
 };
 
 /** 窗口操作 */

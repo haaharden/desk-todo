@@ -44,6 +44,36 @@ export interface Category {
   deletedAt?: number | null;
 }
 
+/** 规划层级（与定时提醒解耦） */
+export type PlanScope = "backlog" | "day" | "week" | "month";
+
+/** 习惯频率类型 */
+export type HabitFrequencyKind = "daily" | "weekdays" | "weeklyCount";
+
+/** 每日 / 弹性习惯 */
+export interface Habit {
+  id: string;
+  name: string;
+  frequencyKind: HabitFrequencyKind;
+  /** frequencyKind === "weekdays" 时选中的星期几：0 = 周日, 1 = 周一 … 6 = 周六 */
+  weekdays: number[];
+  /** frequencyKind === "weeklyCount" 时每周目标次数（1~7） */
+  weeklyTarget: number;
+  /** 可选每日提醒时刻 "HH:MM" */
+  reminderTime: string | null;
+  /** 色彩标识 */
+  color: string;
+  /** 已打卡日期集合（升序去重，"YYYY-MM-DD"） */
+  completedDates: string[];
+  /** 单日打卡/取消打卡最后修改时间戳（用于双端无冲突合并） */
+  checkUpdatedAt?: Record<string, number>;
+  /** 是否暂停归档 */
+  archived: boolean;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt: number | null;
+}
+
 /** 单条待办 */
 export interface Todo {
   /** 唯一 id */
@@ -68,6 +98,23 @@ export interface Todo {
   strongAlert?: boolean;
   /** 手机端解锁横幅置顶（桌面端原样保留） */
   pinned?: boolean;
+  /** 父任务 id（两层子任务；null 表示顶层任务） */
+  parentId?: string | null;
+  /** 规划层级；null/undefined 表示旧版 v3 语义 */
+  planScope?: PlanScope | null;
+  /** 规划目标周期标识（"YYYY-MM-DD" / "YYYY-Www" / "YYYY-MM"） */
+  planTarget?: string | null;
+}
+
+/** 碎碎念条目（无勾选框，支持单条收纳归档） */
+export interface Memo {
+  id: string;
+  content: string;
+  archived: boolean;
+  archivedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt: number | null;
 }
 
 /** data.json 的完整内容 */
@@ -80,18 +127,19 @@ export interface TodoData {
   inboxCollapsed: boolean;
   /** 所有待办；数组顺序就是显示顺序 */
   todos: Todo[];
+  /** 所有习惯；数组顺序就是显示顺序 */
+  habits?: Habit[];
+  /** 所有碎碎念（按创建时间倒序） */
+  memos?: Memo[];
+  /** 最近一次收纳碎碎念的时间（Unix 毫秒） */
+  memoLastTidiedAt?: number | null;
 }
-
-/** 悬停唤醒键 */
-export type WakeKey = "ctrl" | "alt" | "shift" | "none";
 
 /** 界面主题 */
 export type Theme = "dark" | "light";
 
-/** 窗口位置和大小（由后端维护，前端只读） */
-export interface WindowRect {
-  x: number;
-  y: number;
+/** 面板尺寸（由后端维护，前端只读） */
+export interface PanelSize {
   width: number;
   height: number;
 }
@@ -100,38 +148,59 @@ export interface WindowRect {
 export interface Settings {
   /** 文件格式版本号 */
   version: number;
-  /** 穿透模式（平时）背景不透明度 0~1 */
-  passiveOpacity: number;
-  /** 穿透模式（平时）文字不透明度 0~1 */
-  passiveTextOpacity: number;
-  /** 编辑模式背景不透明度 0~1 */
-  activeOpacity: number;
-  /** 编辑模式文字不透明度 0.1~1 */
-  activeTextOpacity: number;
   /** 字体大小 px，8~40 */
   fontSize: number;
   /** 新建提醒时默认的时区（IANA 名称） */
   reminderTimeZone: string;
   /** 主题 */
   theme: Theme;
-  /** 悬停唤醒键 */
-  wakeKey: WakeKey;
-  /** 快捷键：切换编辑模式，如 "Ctrl+Alt+KeyT"；空字符串表示不启用 */
+  /** 快捷键：呼出 / 收起面板，如 "Ctrl+Alt+KeyT"；空字符串表示不启用 */
   hotkeyToggle: string;
   /** 快捷键：快速添加；空字符串表示不启用 */
   hotkeyQuickAdd: string;
-  /** 开机自启 */
+  /** 开机自启（静默驻留托盘） */
   autostart: boolean;
   /** "已完成"区域是否展开 */
   showDone: boolean;
-  /** 窗口位置大小 */
-  window: WindowRect | null;
+  /** 面板记忆尺寸 */
+  panelSize: PanelSize | null;
   /** GitHub 私有仓库同步：仓库名（owner/repo） */
   githubSyncRepo?: string;
   /** GitHub 私有仓库同步：Personal Access Token */
   githubSyncToken?: string;
   /** 是否已启用 GitHub 私有仓库同步 */
   githubSyncEnabled?: boolean;
+  /** GitHub Releases 在线更新监听仓库（owner/repo） */
+  githubUpdateRepo?: string;
+  /** 是否开启碎碎念收纳提醒 */
+  memoTidyEnabled?: boolean;
+  /** 碎碎念膨胀提醒条数阈值（5~100，默认 20） */
+  memoTidyThreshold?: number;
+  /** 碎碎念最长提醒间隔天数（0 表示关闭，默认 7） */
+  memoTidyMaxDays?: number;
+  /** 最近一次提醒或暂缓的本地日期 "YYYY-MM-DD" */
+  memoLastRemindedDay?: string;
+}
+
+/** GitHub Releases 最新版本检测结果 */
+export interface ReleaseUpdateInfo {
+  currentVersion: string;
+  tagName: string;
+  versionName: string;
+  title: string;
+  releaseNotes: string;
+  exeDownloadUrl: string;
+  exeAssetName: string;
+  exeSizeBytes: number;
+  htmlUrl: string;
+  isNewer: boolean;
+}
+
+/** 热更新下载进度 */
+export interface UpdateProgress {
+  downloaded: number;
+  total: number;
+  percent: number;
 }
 
 /** GitHub 同步返回结果 */
@@ -147,11 +216,9 @@ export interface GithubConnectResult {
   message: string;
 }
 
-/** 窗口模式 */
+/** 窗口状态 */
 export interface ModeInfo {
-  /** 是否为编辑模式（可点击） */
-  interactive: boolean;
-  /** 是否锁定在编辑模式 */
+  /** 是否图钉固定（固定后点击窗口外部不自动收起） */
   pinned: boolean;
 }
 

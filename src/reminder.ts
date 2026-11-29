@@ -180,37 +180,57 @@ function localDayEndMs(now: number): number {
   return d.getTime();
 }
 
-/** 今天零点之前仍未完成的待办（往日遗留，无论是否设过提醒） */
+/** 今天零点之前仍未完成的待办（往日遗留；明确放进待办池/周/月规划且无逾期提醒的任务不标红） */
 export function isPastCarryover(todo: Todo, now = Date.now()): boolean {
   if (todo.done || todo.deletedAt != null) return false;
   const startOfToday = localDayStartMs(now);
   if (todo.reminder) {
     return displayEpochMs(todo.reminder) < startOfToday;
   }
+  if (todo.planScope === "backlog" || todo.planScope === "week" || todo.planScope === "month") {
+    return false;
+  }
+  if (todo.planScope === "day") {
+    if (!todo.planTarget) return false;
+    const d = new Date(now);
+    const todayKey = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    return todo.planTarget < todayKey;
+  }
   return todo.createdAt < startOfToday;
 }
 
-/** 属于「今日」分区的待办（不含往日遗留，不含未来日期） */
+/** 属于「今日」分区的待办（不含往日遗留，不含未来日期与未排期待办池） */
 export function isTodayOnlyTodo(todo: Todo, now = Date.now()): boolean {
   if (todo.done || todo.deletedAt != null) return false;
   if (isPastCarryover(todo, now)) return false;
-  if (todo.pinned) return true;
 
   const endOfToday = localDayEndMs(now);
   if (todo.reminder) {
     return isFiredOrOverdue(todo.reminder, now) || displayEpochMs(todo.reminder) <= endOfToday;
   }
+  if (todo.planScope === "backlog") return false;
+  if (todo.pinned) return true;
+  if (todo.planScope === "day") {
+    const d = new Date(now);
+    const todayKey = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    return todo.planTarget === todayKey;
+  }
+  if (todo.planScope === "week" || todo.planScope === "month") return false;
   return todo.createdAt >= localDayStartMs(now);
 }
 
 /** 往日无提醒待办的红色副标（如 "昨天未完成"、"3天前"） */
 export function pastUnscheduledLabel(todo: Todo, now = Date.now()): string {
   const todayStart = localDayStartMs(now);
-  const createdStart = localDayStartMs(todo.createdAt);
-  const days = Math.max(1, Math.round((todayStart - createdStart) / DAY_MS));
+  let refStart = localDayStartMs(todo.createdAt);
+  if (todo.planScope === "day" && todo.planTarget) {
+    const [y, m, d] = todo.planTarget.split("-").map(Number);
+    if (y && m && d) refStart = new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+  }
+  const days = Math.max(1, Math.round((todayStart - refStart) / DAY_MS));
   if (days === 1) return "昨天未完成";
   if (days <= 14) return `${days}天前`;
-  const dt = new Date(todo.createdAt);
+  const dt = new Date(refStart);
   return `${dt.getMonth() + 1}/${dt.getDate()}`;
 }
 

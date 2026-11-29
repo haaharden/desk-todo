@@ -1,4 +1,4 @@
-// 前端入口：读取数据和设置，创建视图，连接后端事件，管理"编辑模式保持"（hold）与 GitHub 同步。
+// 前端入口：读取数据和设置，创建四维规划视图/习惯视图/编辑器/设置，连接后端事件与同步。
 
 import "./styles.css";
 import { api, events, win } from "./api";
@@ -7,46 +7,29 @@ import { TodoStore } from "./store";
 import type { ModeInfo, Settings } from "./types";
 import { $, applyAppearance, isTextField, toast } from "./ui";
 import { EditorView } from "./views/editorView";
-import { SettingsView } from "./views/settingsView";
+import { HabitView } from "./views/habitView";
+import { SettingsView, type UpdateUiState } from "./views/settingsView";
 import { TodoView } from "./views/todoView";
 
-class HoldController {
-  private editing = false;
-  private openPanels = new Set<string>();
+class BlurLockController {
+  private locks = new Set<string>();
   private sent = false;
 
-  constructor() {
-    document.addEventListener("focusin", (e) => {
-      this.editing = isTextField(e.target as Element);
-      this.sync();
-    });
-    document.addEventListener("focusout", () => {
-      window.setTimeout(() => {
-        this.editing = isTextField(document.activeElement);
-        this.sync();
-      }, 0);
-    });
-    window.addEventListener("blur", () => this.sync());
-    window.addEventListener("focus", () => this.sync());
-  }
-
-  setPanelOpen(name: string, open: boolean): void {
-    if (open) this.openPanels.add(name);
-    else this.openPanels.delete(name);
-    this.sync();
-  }
-
-  assumeHeld(): void {
-    this.sent = true;
-    window.setTimeout(() => this.sync(), 500);
-  }
-
-  private sync(): void {
-    const want = this.openPanels.size > 0 || (this.editing && document.hasFocus());
+  async setLock(name: string, locked: boolean): Promise<void> {
+    if (locked) this.locks.add(name);
+    else this.locks.delete(name);
+    const want = this.locks.size > 0;
     if (want !== this.sent) {
       this.sent = want;
-      void api.setHold(want);
+      await api.setBlurLock(want);
     }
+  }
+
+  async confirm(message: string): Promise<boolean> {
+    await this.setLock("confirm", true);
+    const ok = window.confirm(message);
+    window.setTimeout(() => void this.setLock("confirm", false), 160);
+    return ok;
   }
 }
 
@@ -65,6 +48,14 @@ async function boot(): Promise<void> {
 
   const syncBtn = $<HTMLButtonElement>("btn-sync");
   syncBtn.innerHTML = icons.sync;
+
+  const updateCheckBtn = $<HTMLButtonElement>("btn-update-check");
+  updateCheckBtn.innerHTML = icons.update;
+  updateCheckBtn.title = `检查更新（当前 v${info.version}）`;
+
+  const updateReadyBtn = $<HTMLButtonElement>("btn-update-ready");
+  const updateReadyFill = updateReadyBtn.querySelector<HTMLElement>(".update-pill-fill")!;
+  const updateReadyLabel = $("btn-update-label");
 
   function refreshSyncButtonVisibility(): void {
     syncBtn.classList.toggle("hidden", !settings.githubSyncEnabled);
@@ -96,7 +87,118 @@ async function boot(): Promise<void> {
     syncTimer = window.setTimeout(() => void runGithubSync(true), 3000);
   }
 
-  // ---- 待办数据和列表 ----
+  const updateState: UpdateUiState = {
+    checking: false,
+    installing: false,
+    progress: 0,
+    release: null,
+    error: null,
+  };
+
+  function renderUpdateUi(): void {
+    const rel = updateState.release;
+    const hasNew = !!rel && rel.isNewer;
+
+    updateCheckBtn.classList.toggle("hidden", hasNew);
+    updateCheckBtn.classList.toggle("spinning", updateState.checking);
+    updateCheckBtn.disabled = updateState.checking || updateState.installing;
+    updateCheckBtn.title = updateState.checking ? "正在检查更新…" : `检查更新（当前 v${info.version}）`;
+
+    updateReadyBtn.classList.toggle("hidden", !hasNew);
+    updateReadyBtn.classList.toggle("is-installing", updateState.installing);
+    updateReadyBtn.disabled = updateState.installing;
+
+    if (hasNew && rel) {
+      if (updateState.installing) {
+        updateReadyLabel.textContent = updateState.progress >= 100 ? "重启中…" : `更新 ${updateState.progress}%`;
+        updateReadyFill.style.width = `${updateState.progress}%`;
+      } else {
+        updateReadyLabel.textContent = `更新 ${rel.tagName}`;
+        updateReadyFill.style.width = "0%";
+      }
+      const sizeText = rel.exeSizeBytes > 0 ? ` (${(rel.exeSizeBytes / (1024 * 1024)).toFixed(1)} MB)` : "";
+      const notes = rel.releaseNotes.trim().slice(0, 140);
+      updateReadyBtn.title = notes
+        ? `点击更新到 ${rel.tagName}${sizeText}\n${notes}`
+        : `点击一键热更新到 ${rel.tagName}${sizeText}`;
+    }
+
+    settingsView.setUpdateState(updateState);
+  }
+
+  async function runCheckUpdate(silent: boolean, repoOverride?: string): Promise<void> {
+    if (updateState.checking || updateState.installing) return;
+    updateState.checking = true;
+    if (!silent) updateState.error = null;
+    renderUpdateUi();
+    try {
+      const rel = await api.checkUpdate(repoOverride ?? settings.githubUpdateRepo);
+      updateState.release = rel;
+      updateState.error = null;
+      if (!silent) {
+        if (rel.isNewer) {
+          toast(
+            rel.exeDownloadUrl
+              ? `发现新版本 ${rel.tagName}，点击顶部「更新」按钮一键升级`
+              : `发现新版本 ${rel.tagName}（安装包仍在上传中）`,
+            3600,
+          );
+        } else {
+          toast(`当前已是最新版 v${info.version}`, 2200);
+        }
+      }
+    } catch (e) {
+      const msg = String(e);
+      if (!silent) {
+        updateState.error = msg;
+        toast(msg, 4500);
+      }
+    } finally {
+      updateState.checking = false;
+      renderUpdateUi();
+    }
+  }
+
+  async function runInstallUpdate(): Promise<void> {
+    if (updateState.installing) return;
+    let rel = updateState.release;
+    if (!rel || !rel.isNewer) {
+      await runCheckUpdate(false);
+      rel = updateState.release;
+      if (!rel || !rel.isNewer) return;
+    }
+    if (!rel.exeDownloadUrl) {
+      await runCheckUpdate(false);
+      rel = updateState.release;
+      if (!rel || !rel.exeDownloadUrl) {
+        toast("该版本尚未上传 Windows 安装包，请稍后重试", 4000);
+        return;
+      }
+    }
+
+    updateState.installing = true;
+    updateState.progress = 0;
+    updateState.error = null;
+    void blurLock.setLock("update", true);
+    renderUpdateUi();
+    toast(`开始下载 ${rel.tagName}，完成后将自动重启更新`, 3000);
+
+    try {
+      await api.installUpdate(rel.exeDownloadUrl, rel.exeSizeBytes);
+      updateState.progress = 100;
+      renderUpdateUi();
+      toast("更新已就绪，正在重启 DeskTodo…", 4000);
+    } catch (e) {
+      const msg = String(e);
+      updateState.installing = false;
+      updateState.progress = 0;
+      updateState.error = msg;
+      void blurLock.setLock("update", false);
+      renderUpdateUi();
+      toast(`更新失败：${msg}`, 6000);
+    }
+  }
+
   const store = new TodoStore(data, async (d) => {
     try {
       await api.saveTodos(d);
@@ -106,19 +208,30 @@ async function boot(): Promise<void> {
     }
   });
 
-  const hold = new HoldController();
+  const blurLock = new BlurLockController();
 
   const editorView = new EditorView(store, {
     getDefaultTimeZone: () => settings.reminderTimeZone,
-    onOpenChange: (open) => hold.setPanelOpen("editor", open),
+    onOpenChange: (open) => void blurLock.setLock("editor", open),
+    confirmAction: (msg) => blurLock.confirm(msg),
+  });
+
+  const habitView = new HabitView(store, {
+    onOpenChange: (open) => void blurLock.setLock("habits", open),
+    confirmAction: (msg) => blurLock.confirm(msg),
   });
 
   const todoView = new TodoView(store, {
+    getSettings: () => settings,
     getDefaultTimeZone: () => settings.reminderTimeZone,
     getShowDone: () => settings.showDone,
     setShowDone: (show) => void saveSettings({ ...settings, showDone: show }),
+    snoozeMemoTidyToday: (todayKey) => void saveSettings({ ...settings, memoLastRemindedDay: todayKey }),
     openEditor: (id) => editorView.open(id),
-    openNewEditor: (defaultCatId) => editorView.openNew(defaultCatId),
+    openNewEditor: (opts) => editorView.openNew(opts),
+    openHabits: (focusNew) => habitView.open(focusNew),
+    openSettings: () => settingsView.open(),
+    confirmAction: (msg) => blurLock.confirm(msg),
   });
 
   async function saveSettings(next: Settings): Promise<void> {
@@ -143,7 +256,7 @@ async function boot(): Promise<void> {
     getSettings: () => settings,
     onPreview: (s) => applyAppearance(s),
     onChange: (s) => void saveSettings(s),
-    onOpenChange: (open) => hold.setPanelOpen("settings", open),
+    onOpenChange: (open) => void blurLock.setLock("settings", open),
     onGithubConnect: async (repo, token) => {
       if (syncing) return;
       syncing = true;
@@ -174,22 +287,27 @@ async function boot(): Promise<void> {
         toast(`断开失败：${e}`, 5000);
       }
     },
+    onCheckUpdate: async (repo) => {
+      await runCheckUpdate(false, repo);
+    },
+    onInstallUpdate: async () => {
+      await runInstallUpdate();
+    },
   });
 
-  // ---- 窗口模式 ----
+  renderUpdateUi();
+
   function setMode(m: ModeInfo): void {
     mode = m;
-    document.body.classList.toggle("mode-active", m.interactive);
-    document.body.classList.toggle("mode-passive", !m.interactive);
     document.body.classList.toggle("pinned", m.pinned);
-    if (!m.interactive) (document.activeElement as HTMLElement | null)?.blur?.();
   }
   setMode(mode);
 
-  // ---- 标题栏按钮 ----
   $("btn-pin").innerHTML = icons.pin;
   $("btn-settings").innerHTML = icons.gear;
   $("btn-hide").innerHTML = icons.minus;
+  updateCheckBtn.addEventListener("click", () => void runCheckUpdate(false));
+  updateReadyBtn.addEventListener("click", () => void runInstallUpdate());
   syncBtn.addEventListener("click", () => void runGithubSync(false));
   $("btn-pin").addEventListener("click", () => void api.setPinned(!mode.pinned));
   $("btn-settings").addEventListener("click", () => settingsView.open());
@@ -203,17 +321,82 @@ async function boot(): Promise<void> {
     if (!isTextField(e.target as Element)) e.preventDefault();
   });
 
-  // ---- 后端事件 ----
+  // 全局快捷键：Alt+1~4 切换四维地平线，Alt+←/→ 翻周期，Esc 分层收起
+  document.addEventListener("keydown", (e) => {
+    if (e.altKey && !editorView.isOpen && !settingsView.isOpen && !habitView.isOpen) {
+      if (e.key === "1") {
+        e.preventDefault();
+        todoView.switchHorizon("day");
+        return;
+      }
+      if (e.key === "2") {
+        e.preventDefault();
+        todoView.switchHorizon("week");
+        return;
+      }
+      if (e.key === "3") {
+        e.preventDefault();
+        todoView.switchHorizon("month");
+        return;
+      }
+      if (e.key === "4") {
+        e.preventDefault();
+        todoView.switchHorizon("backlog");
+        return;
+      }
+      if (e.key === "5") {
+        e.preventDefault();
+        todoView.switchHorizon("memo");
+        return;
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        todoView.shiftPeriod(-1);
+        return;
+      }
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        todoView.shiftPeriod(1);
+        return;
+      }
+    }
+
+    if (e.key !== "Escape") return;
+    if (editorView.isOpen) {
+      editorView.close(false);
+      return;
+    }
+    if (habitView.isOpen) {
+      habitView.close();
+      return;
+    }
+    if (settingsView.isOpen) {
+      settingsView.close();
+      return;
+    }
+    if (todoView.isAnyPopoverOpen) {
+      todoView.closePopovers();
+      return;
+    }
+    void api.hideWindow();
+  });
+
   await events.onModeChanged(setMode);
+  await events.onPanelShown(() => {
+    todoView.render();
+    if (!editorView.isOpen && !settingsView.isOpen && !habitView.isOpen) {
+      todoView.focusInput();
+    }
+  });
   await events.onQuickAdd(() => {
-    hold.assumeHeld();
     settingsView.close();
-    editorView.close();
-    setMode({ ...mode, interactive: true });
+    habitView.close();
+    editorView.close(false);
     todoView.focusInput();
   });
   await events.onOpenSettings(() => {
-    editorView.close();
+    editorView.close(false);
+    habitView.close();
     settingsView.open();
   });
   await events.onSettingsChanged((s) => {
@@ -230,12 +413,17 @@ async function boot(): Promise<void> {
     todoView.ring(r.id);
     if (text) toast(`⏰ ${text}`, 8000);
   });
+  await events.onUpdateProgress((p) => {
+    updateState.progress = p.percent;
+    renderUpdateUi();
+  });
 
   await api.frontendReady();
 
-  // 启动时静默同步一次，并每 5 分钟检查一次云端更新
   void runGithubSync(true);
   window.setInterval(() => void runGithubSync(true), 5 * 60 * 1000);
+  window.setTimeout(() => void runCheckUpdate(true), 3000);
+  window.setInterval(() => void runCheckUpdate(true), 4 * 60 * 60 * 1000);
 
   const warnings = await api.takeWarnings();
   if (warnings.length > 0) toast(warnings.join("\n"), 8000);

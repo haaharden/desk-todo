@@ -12,6 +12,7 @@ use crate::hotkeys;
 use crate::models::{Settings, TodoData};
 use crate::reminders;
 use crate::state::AppState;
+use crate::updater::{self, ReleaseUpdateInfo};
 use crate::window_fx::ModeInfo;
 
 /// 应用信息（设置面板底部显示）。
@@ -66,7 +67,7 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
     state.settings()
 }
 
-/// 更新设置：保存，并让快捷键、开机自启、唤醒键立即生效。
+/// 更新设置：保存，并让快捷键、开机自启立即生效。
 ///
 /// 某一项生效失败时（比如快捷键被占用），该项退回旧值，其余照常保存，
 /// 并返回错误说明；前端收到错误后会重新读取设置刷新界面。
@@ -78,8 +79,8 @@ pub fn update_settings(
 ) -> Result<Settings, String> {
     let old = state.settings();
     let mut new = settings.sanitized();
-    // 窗口位置由后端负责维护，不用前端传来的值
-    new.window = old.window;
+    // 面板尺寸由后端负责维护，不用前端传来的值
+    new.panel_size = old.panel_size;
 
     let mut errors: Vec<String> = Vec::new();
 
@@ -105,7 +106,6 @@ pub fn update_settings(
         }
     }
 
-    state.fx.set_wake_key(new.wake_key);
     state.replace_settings(new.clone())?;
 
     if errors.is_empty() {
@@ -115,22 +115,22 @@ pub fn update_settings(
     }
 }
 
-/// 读取当前窗口模式。
+/// 读取当前窗口状态（是否图钉固定）。
 #[tauri::command]
 pub fn get_mode(state: State<'_, AppState>) -> ModeInfo {
     state.fx.info()
 }
 
-/// 锁定 / 解除锁定编辑模式（界面上的图钉按钮）。
+/// 切换"图钉固定"（固定后点击窗口外部不自动收起）。
 #[tauri::command]
 pub fn set_pinned(app: AppHandle, state: State<'_, AppState>, pinned: bool) {
     state.fx.set_pinned(&app, pinned);
 }
 
-/// 前端通知"正在输入 / 设置面板打开"，期间保持编辑模式。
+/// 前端通知"打开了编辑器/设置/确认框"，期间失焦不自动收起。
 #[tauri::command]
-pub fn set_hold(app: AppHandle, state: State<'_, AppState>, hold: bool) {
-    state.fx.set_hold(&app, hold);
+pub fn set_blur_lock(state: State<'_, AppState>, locked: bool) {
+    state.fx.set_blur_lock(locked);
 }
 
 /// 取走启动过程中积累的警告。
@@ -284,4 +284,52 @@ pub fn github_sync_disconnect(state: State<'_, AppState>) -> Result<Settings, St
     next.github_sync_token.clear();
     state.replace_settings(next.clone())?;
     Ok(next)
+}
+
+/// 检查 GitHub Releases 最新版本（可选传入自定义仓库，否则读取设置中的 `github_update_repo`）。
+#[tauri::command]
+pub async fn check_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    repo: Option<String>,
+) -> Result<ReleaseUpdateInfo, String> {
+    let target_repo = repo
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.settings().github_update_repo);
+    let current = app.package_info().version.to_string();
+
+    tauri::async_runtime::spawn_blocking(move || updater::check_latest_release(&target_repo, &current))
+        .await
+        .map_err(|e| format!("检查更新任务异常：{e}"))?
+}
+
+/// 下载指定 Release 的 exe 资产并执行无感替换重启。
+#[tauri::command]
+pub async fn install_update(
+    app: AppHandle,
+    download_url: String,
+    expected_size: u64,
+) -> Result<(), String> {
+    let current = app.package_info().version.to_string();
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        updater::download_and_apply(&app_clone, &download_url, expected_size, &current)
+    })
+    .await
+    .map_err(|e| format!("安装更新任务异常：{e}"))?
+}
+
+/// 在系统默认浏览器中打开外部链接（如 GitHub Release 发布页）。
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let clean = url.trim();
+    if !clean.starts_with("https://") && !clean.starts_with("http://") {
+        return Err("仅支持打开 http/https 链接".into());
+    }
+    std::process::Command::new("cmd")
+        .args(["/C", "start", "", clean])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("打开浏览器失败：{e}"))
 }

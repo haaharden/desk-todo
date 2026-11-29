@@ -25,10 +25,6 @@ export function toast(msg: string, ms = 3500): void {
 export function applyAppearance(s: Settings): void {
   const root = document.documentElement;
   root.dataset.theme = s.theme;
-  root.style.setProperty("--passive-alpha", String(s.passiveOpacity));
-  root.style.setProperty("--passive-text-alpha", String(s.passiveTextOpacity));
-  root.style.setProperty("--active-alpha", String(s.activeOpacity));
-  root.style.setProperty("--active-text-alpha", String(s.activeTextOpacity));
   root.style.setProperty("--font-size", `${s.fontSize}px`);
 }
 

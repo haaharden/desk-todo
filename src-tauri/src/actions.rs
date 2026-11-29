@@ -4,9 +4,11 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use crate::autostart;
 use crate::state::{lock, AppState};
-use crate::window_fx::MAIN_LABEL;
+use crate::window_fx::{self, MAIN_LABEL};
 
-/// 推送给前端的事件：快速添加（前端聚焦到输入框）
+/// 推送给前端的事件：面板已呼出（前端刷新时间显示并聚焦输入框）
+pub const EVENT_PANEL_SHOWN: &str = "panel-shown";
+/// 推送给前端的事件：快速添加（前端关闭子面板并聚焦输入框）
 pub const EVENT_QUICK_ADD: &str = "quick-add";
 /// 推送给前端的事件：打开设置面板
 pub const EVENT_OPEN_SETTINGS: &str = "open-settings";
@@ -20,26 +22,48 @@ fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window(MAIN_LABEL)
 }
 
-/// 显示窗口。
+/// 居中呼出命令面板并获取焦点。
 pub fn show_window(app: &AppHandle) {
     if let Some(w) = main_window(app) {
+        let state = app.state::<AppState>();
+        let saved_size = state.settings().panel_size;
+        window_fx::position_centered(&w, saved_size);
+        state.fx.mark_shown();
+        let _ = w.unminimize();
         let _ = w.show();
-        app.state::<AppState>().fx.set_visible(app, true);
+        let _ = w.set_focus();
+        let _ = app.emit(EVENT_PANEL_SHOWN, ());
     }
 }
 
-/// 隐藏窗口（同时解除锁定的编辑模式，下次显示时回到穿透模式）。
+/// 隐藏命令面板回托盘（同时解除图钉固定和失焦锁定）。
 pub fn hide_window(app: &AppHandle) {
     if let Some(w) = main_window(app) {
         let state = app.state::<AppState>();
         state.fx.set_pinned(app, false);
+        state.fx.set_blur_lock(false);
         let _ = w.hide();
-        state.fx.set_visible(app, false);
     }
 }
 
-/// 显示 / 隐藏 切换。
-pub fn toggle_visible(app: &AppHandle) {
+/// 窗口失去焦点时调用：未图钉固定且未处于子面板/弹窗状态时自动隐藏。
+pub fn hide_on_blur(app: &AppHandle) {
+    let Some(w) = main_window(app) else { return };
+    if !w.is_visible().unwrap_or(false) {
+        return;
+    }
+    let state = app.state::<AppState>();
+    if state.fx.try_consume_blur_hide() {
+        let _ = w.hide();
+    }
+}
+
+/// 呼出 / 收起切换。`from_tray` 为 true 时防止"点托盘先触发失焦隐藏、随即又重新弹出"。
+pub fn toggle_visible(app: &AppHandle, from_tray: bool) {
+    let state = app.state::<AppState>();
+    if from_tray && state.fx.was_hidden_by_blur_recently() {
+        return;
+    }
     let visible = main_window(app)
         .and_then(|w| w.is_visible().ok())
         .unwrap_or(false);
@@ -50,40 +74,24 @@ pub fn toggle_visible(app: &AppHandle) {
     }
 }
 
-/// 切换"锁定编辑模式"。进入时顺便显示窗口并获取焦点，方便直接打字。
-pub fn toggle_pinned(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let pin = !state.fx.is_pinned();
-    if pin {
-        show_window(app);
-        state.fx.set_pinned(app, true);
-        if let Some(w) = main_window(app) {
-            let _ = w.set_focus();
-        }
-    } else {
-        state.fx.set_pinned(app, false);
-    }
-}
-
-/// 快速添加：显示窗口、进入编辑模式、通知前端聚焦输入框。
-///
-/// 这里先替前端打开 hold，保证窗口立即可输入；
-/// 前端输入框失去焦点时会自己把 hold 关掉，窗口回到穿透模式。
+/// 快速添加：呼出命令面板，通知前端关闭覆层并聚焦输入框。
 pub fn quick_add(app: &AppHandle) {
-    show_window(app);
-    app.state::<AppState>().fx.set_hold(app, true);
-    if let Some(w) = main_window(app) {
+    let visible = main_window(app)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    if !visible {
+        show_window(app);
+    } else if let Some(w) = main_window(app) {
+        app.state::<AppState>().fx.mark_shown();
         let _ = w.set_focus();
     }
     let _ = app.emit(EVENT_QUICK_ADD, ());
 }
 
-/// 打开设置面板。
+/// 打开设置面板（打开期间自动保持不因切窗失焦收起，方便去浏览器复制 Token）。
 pub fn open_settings(app: &AppHandle) {
+    app.state::<AppState>().fx.set_blur_lock(true);
     show_window(app);
-    if let Some(w) = main_window(app) {
-        let _ = w.set_focus();
-    }
     let _ = app.emit(EVENT_OPEN_SETTINGS, ());
 }
 

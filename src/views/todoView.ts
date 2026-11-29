@@ -1,9 +1,23 @@
-// 待办列表视图（与手机端 Phone ToDo 的 TodoScreen 1:1 对齐）。
-// - 「今日」视图：往日遗留（左侧 2.5px 朱红竖轨 + 暖红纸面） + 今日（纯表面，已到点原位标红）
-// - 「全部」视图：横向分类胶囊 + 统一排序列表 + 可折叠已完成
-// - 顶部快捷添加自带默认定时胶囊（默认 +30分），回车直接带定时提醒入库
+// 四维规划主视图（今日 / 本周 / 本月 / 待办池）+ 提前规划 + 每日/弹性习惯 + 两层子任务拆解。
 
 import { icons } from "../icons";
+import {
+  evaluateMemoTidy,
+  formatDayHeader,
+  formatMemoTime,
+  formatMonthHeader,
+  formatWeekHeader,
+  habitDaySummary,
+  habitStatusChip,
+  isHabitDoneOnDay,
+  monthKeyOfDay,
+  planBadgeLabel,
+  shiftDayKey,
+  shiftMonthKey,
+  shiftWeekKey,
+  todayDayKey,
+  weekKeyOfDay,
+} from "../planner";
 import {
   defaultReminder,
   displayEpochMs,
@@ -16,108 +30,195 @@ import {
   quickReminderAt,
   reminderSummary,
 } from "../reminder";
-import { MAX_CATEGORY_LENGTH, MAX_TEXT_LENGTH, type TodoStore } from "../store";
-import type { Reminder, Todo } from "../types";
+import { MAX_CATEGORY_LENGTH, MAX_MEMO_LENGTH, MAX_TEXT_LENGTH, type TodoStore } from "../store";
+import type { Memo, PlanScope, Reminder, Settings, Todo } from "../types";
 import { $, toast } from "../ui";
+import type { OpenNewOptions } from "./editorView";
+
+export type HorizonTab = "day" | "week" | "month" | "backlog" | "memo";
 
 export interface TodoViewOptions {
+  getSettings: () => Settings;
   getDefaultTimeZone: () => string;
   getShowDone: () => boolean;
   setShowDone: (show: boolean) => void;
+  snoozeMemoTidyToday: (todayKey: string) => void;
   openEditor: (id: string) => void;
-  openNewEditor: (defaultCategoryId: string | null) => void;
+  openNewEditor: (opts: OpenNewOptions) => void;
+  openHabits: (focusNew?: boolean) => void;
+  openSettings: () => void;
+  confirmAction: (message: string) => Promise<boolean>;
 }
 
-type ScopeTab = "today" | "all";
-type QuickPresetMode = "30m" | "1h" | "tonight" | "tomorrow" | "none";
+type QuickPresetMode = "none" | "15m" | "30m" | "1h" | "tonight" | "tomorrow";
 
-const PRESET_ORDER: readonly QuickPresetMode[] = ["30m", "1h", "tonight", "tomorrow", "none"];
 const RING_MS = 30_000;
 
 export class TodoView {
-  private readonly tabTodayBtn = $<HTMLButtonElement>("tab-today");
-  private readonly tabAllBtn = $<HTMLButtonElement>("tab-all");
-  private readonly tabTodayCountEl = $("tab-today-count");
-  private readonly tabAllCountEl = $("tab-all-count");
+  private readonly periodPrevBtn = $<HTMLButtonElement>("period-prev");
+  private readonly periodNextBtn = $<HTMLButtonElement>("period-next");
+  private readonly periodLabelBtn = $<HTMLButtonElement>("period-label-btn");
+  private readonly periodTitleEl = $("period-title");
+  private readonly periodSubtitleEl = $("period-subtitle");
+  private readonly periodResetBtn = $<HTMLButtonElement>("period-reset");
+
+  private readonly tabDayBtn = $<HTMLButtonElement>("tab-day");
+  private readonly tabWeekBtn = $<HTMLButtonElement>("tab-week");
+  private readonly tabMonthBtn = $<HTMLButtonElement>("tab-month");
+  private readonly tabBacklogBtn = $<HTMLButtonElement>("tab-backlog");
+  private readonly tabMemoBtn = $<HTMLButtonElement>("tab-memo");
+  private readonly tabDayCountEl = $("tab-day-count");
+  private readonly tabWeekCountEl = $("tab-week-count");
+  private readonly tabMonthCountEl = $("tab-month-count");
+  private readonly tabBacklogCountEl = $("tab-backlog-count");
+  private readonly tabMemoCountEl = $("tab-memo-count");
+  private readonly tabMemoDotEl = $("tab-memo-dot");
+
   private readonly form = $<HTMLFormElement>("add-form");
   private readonly input = $<HTMLInputElement>("new-todo");
   private readonly timePillBtn = $<HTMLButtonElement>("quick-time-pill");
+  private readonly timePopover = $("quick-time-popover");
+  private readonly planPopover = $("plan-popover");
   private readonly listRoot = $("list-root");
   private readonly doneSection = $("done-section");
   private readonly doneToggle = $<HTMLButtonElement>("done-toggle");
   private readonly clearDoneBtn = $<HTMLButtonElement>("clear-done");
   private readonly doneList = $<HTMLUListElement>("done-list");
 
-  private currentTab: ScopeTab = "today";
-  private selectedCategoryFilter: string | null = null; // null=全部, "__inbox__"=收集箱, else=categoryId
-  private quickPreset: QuickPresetMode = "30m";
+  private currentHorizon: HorizonTab = "day";
+  private viewedDay = todayDayKey();
+  private viewedWeek = weekKeyOfDay(todayDayKey());
+  private viewedMonth = monthKeyOfDay(todayDayKey());
+  private backlogMode: "backlog" | "all" = "backlog";
+  private selectedCategoryFilter: string | null = null;
+  private quickPreset: QuickPresetMode = "none";
+
+  private expandedParents = new Set<string>();
+  private habitsCollapsed = false;
+  private showPeriodDone = false;
+  private showArchivedMemos = false;
+  private planPopoverTodoId: string | null = null;
   private ringing = new Map<string, number>();
 
   constructor(
     private readonly store: TodoStore,
     private readonly opts: TodoViewOptions,
   ) {
-    // 顶部「新建详情」按钮
+    this.periodPrevBtn.innerHTML = icons.chevronLeft;
+    this.periodNextBtn.innerHTML = icons.chevronRight;
+    $("capture-icon").innerHTML = icons.plus;
     $("btn-new-detail").innerHTML = icons.plus;
+
     $("btn-new-detail").addEventListener("click", () => {
-      const cat =
-        this.selectedCategoryFilter === null || this.selectedCategoryFilter === "__inbox__"
-          ? null
-          : this.selectedCategoryFilter;
-      this.opts.openNewEditor(cat);
+      this.closePopovers();
+      this.opts.openNewEditor({
+        defaultCategoryId: this.currentCategoryForNew(),
+        draftText: this.input.value.trim(),
+        planScope: this.currentPlanScopeForNew(),
+        planTarget: this.currentPlanTargetForNew(),
+        defaultReminderOn: this.currentHorizon === "day" && this.quickPreset !== "none",
+      });
     });
 
-    // 今日 <-> 全部 切换
-    this.tabTodayBtn.addEventListener("click", () => {
-      this.currentTab = "today";
-      this.render();
-    });
-    this.tabAllBtn.addEventListener("click", () => {
-      this.currentTab = "all";
-      this.render();
+    this.periodPrevBtn.addEventListener("click", () => this.shiftPeriod(-1));
+    this.periodNextBtn.addEventListener("click", () => this.shiftPeriod(1));
+    this.periodLabelBtn.addEventListener("click", () => this.resetToCurrentPeriod());
+    this.periodResetBtn.addEventListener("click", () => this.resetToCurrentPeriod());
+
+    for (const [btn, h] of [
+      [this.tabDayBtn, "day"],
+      [this.tabWeekBtn, "week"],
+      [this.tabMonthBtn, "month"],
+      [this.tabBacklogBtn, "backlog"],
+      [this.tabMemoBtn, "memo"],
+    ] as const) {
+      btn.addEventListener("click", () => this.switchHorizon(h));
+    }
+
+    // 快捷定时弹层
+    this.timePillBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.closePlanPopover();
+      if (this.isTimePopoverOpen) this.closeTimePopover();
+      else this.openTimePopover();
     });
 
-    // 快捷定时胶囊：点一下循环切换默认提醒时间
-    this.timePillBtn.addEventListener("click", () => {
-      const idx = PRESET_ORDER.indexOf(this.quickPreset);
-      this.quickPreset = PRESET_ORDER[(idx + 1) % PRESET_ORDER.length];
-      this.updateQuickTimePill();
-      this.input.focus();
+    this.timePopover.querySelectorAll<HTMLButtonElement>(".tp-item[data-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.quickPreset = (btn.dataset.preset as QuickPresetMode) || "none";
+        this.updateQuickTimePill();
+        this.closeTimePopover();
+        this.input.focus();
+      });
     });
 
-    // 回车快速添加：默认自带定时提醒，无需点开关
+    $("tp-open-custom").addEventListener("click", () => {
+      const draft = this.input.value.trim();
+      this.input.value = "";
+      this.closeTimePopover();
+      this.opts.openNewEditor({
+        defaultCategoryId: this.currentCategoryForNew(),
+        draftText: draft,
+        planScope: this.currentPlanScopeForNew(),
+        planTarget: this.currentPlanTargetForNew(),
+        defaultReminderOn: true,
+      });
+    });
+
+    // 点击外部关闭所有浮层
+    document.addEventListener("mousedown", (e) => {
+      const target = e.target as Node;
+      if (this.isTimePopoverOpen && !this.timePopover.contains(target) && !this.timePillBtn.contains(target)) {
+        this.closeTimePopover();
+      }
+      if (this.isPlanPopoverOpen && !this.planPopover.contains(target)) {
+        this.closePlanPopover();
+      }
+    });
+
+    // 回车语境感知快速添加
     this.form.addEventListener("submit", (e) => {
       e.preventDefault();
       const text = this.input.value.trim();
       if (!text) return;
-      const cat =
-        this.currentTab === "all" &&
-        this.selectedCategoryFilter !== null &&
-        this.selectedCategoryFilter !== "__inbox__"
-          ? this.selectedCategoryFilter
-          : null;
-      const rem = this.buildQuickPresetReminder();
-      this.store.add(text, cat, rem, false, false);
+      if (this.currentHorizon === "memo") {
+        this.store.addMemo(text);
+        this.input.value = "";
+        this.closePopovers();
+        return;
+      }
+      const scope = this.currentPlanScopeForNew();
+      const target = this.currentPlanTargetForNew();
+      const rem = this.currentHorizon === "day" ? this.buildPresetReminder(this.quickPreset) : null;
+      this.store.add(text, this.currentCategoryForNew(), rem, false, false, scope, target, null);
       this.input.value = "";
+      this.closePopovers();
       this.updateQuickTimePill();
     });
 
     this.input.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        this.input.value = "";
-        this.input.blur();
+        if (this.isAnyPopoverOpen) {
+          e.stopPropagation();
+          this.closePopovers();
+        } else if (this.input.value.length > 0) {
+          e.stopPropagation();
+          this.input.value = "";
+        }
       }
     });
 
     this.doneToggle.addEventListener("click", () => this.opts.setShowDone(!this.opts.getShowDone()));
     this.clearDoneBtn.addEventListener("click", () => {
       const n = this.store.done.length;
-      if (n > 0 && window.confirm(`清空 ${n} 条已完成的待办？`)) this.store.clearDone();
+      if (n === 0) return;
+      void this.opts.confirmAction(`清空 ${n} 条已完成的待办？`).then((ok) => {
+        if (ok) this.store.clearDone();
+      });
     });
 
     this.store.subscribe(() => this.render());
 
-    // 每 30 秒静默刷新一次界面：保证到点瞬间翻红、跨零点自动转入「往日遗留」
     window.setInterval(() => {
       this.updateQuickTimePill();
       this.render();
@@ -127,27 +228,101 @@ export class TodoView {
     this.render();
   }
 
-  focusInput(): void {
-    this.updateQuickTimePill();
-    this.input.focus();
-    this.input.select();
+  get isTimePopoverOpen(): boolean {
+    return !this.timePopover.classList.contains("hidden");
   }
 
-  ring(id: string): void {
-    window.clearTimeout(this.ringing.get(id));
-    this.ringing.set(
-      id,
-      window.setTimeout(() => {
-        this.ringing.delete(id);
-        this.render();
-      }, RING_MS),
-    );
+  get isPlanPopoverOpen(): boolean {
+    return !this.planPopover.classList.contains("hidden");
+  }
+
+  get isAnyPopoverOpen(): boolean {
+    return this.isTimePopoverOpen || this.isPlanPopoverOpen;
+  }
+
+  closePopovers(): void {
+    this.closeTimePopover();
+    this.closePlanPopover();
+  }
+
+  closeTimePopover(): void {
+    this.timePopover.classList.add("hidden");
+    this.timePillBtn.classList.remove("is-open");
+  }
+
+  closePlanPopover(): void {
+    this.planPopover.classList.add("hidden");
+    this.planPopoverTodoId = null;
+  }
+
+  switchHorizon(h: HorizonTab): void {
+    if (this.currentHorizon === h) return;
+    this.currentHorizon = h;
+    this.showPeriodDone = false;
+    this.closePopovers();
+    this.updateQuickTimePill();
     this.render();
   }
 
-  private buildQuickPresetReminder(): Reminder | null {
+  shiftPeriod(delta: number): void {
+    if (this.currentHorizon === "day") {
+      this.viewedDay = shiftDayKey(this.viewedDay, delta);
+    } else if (this.currentHorizon === "week") {
+      this.viewedWeek = shiftWeekKey(this.viewedWeek, delta);
+    } else if (this.currentHorizon === "month") {
+      this.viewedMonth = shiftMonthKey(this.viewedMonth, delta);
+    }
+    this.closePopovers();
+    this.render();
+  }
+
+  private resetToCurrentPeriod(): void {
+    const today = todayDayKey();
+    if (this.currentHorizon === "day") this.viewedDay = today;
+    else if (this.currentHorizon === "week") this.viewedWeek = weekKeyOfDay(today);
+    else if (this.currentHorizon === "month") this.viewedMonth = monthKeyOfDay(today);
+    this.render();
+  }
+
+  private currentPlanScopeForNew(): PlanScope {
+    if (this.currentHorizon === "day") return "day";
+    if (this.currentHorizon === "week") return "week";
+    if (this.currentHorizon === "month") return "month";
+    return "backlog";
+  }
+
+  private currentPlanTargetForNew(): string | null {
+    if (this.currentHorizon === "day") return this.viewedDay;
+    if (this.currentHorizon === "week") return this.viewedWeek;
+    if (this.currentHorizon === "month") return this.viewedMonth;
+    return null;
+  }
+
+  private currentCategoryForNew(): string | null {
+    if (this.currentHorizon !== "backlog") return null;
+    if (this.selectedCategoryFilter === null || this.selectedCategoryFilter === "__inbox__") return null;
+    return this.selectedCategoryFilter;
+  }
+
+  private openTimePopover(): void {
+    this.refreshPopoverPreviewTimes();
+    this.timePopover.classList.remove("hidden");
+    this.timePillBtn.classList.add("is-open");
+  }
+
+  private refreshPopoverPreviewTimes(): void {
+    for (const key of ["15m", "30m", "1h"] as const) {
+      const el = this.timePopover.querySelector<HTMLElement>(`[data-preset-time="${key}"]`);
+      const rem = this.buildPresetReminder(key);
+      if (el && rem) el.textContent = rem.time;
+    }
+  }
+
+  private buildPresetReminder(mode: QuickPresetMode): Reminder | null {
     const tz = this.opts.getDefaultTimeZone();
-    switch (this.quickPreset) {
+    switch (mode) {
+      case "15m":
+        return quickReminderAfterMinutes(15, tz);
       case "30m":
         return defaultReminder(tz);
       case "1h":
@@ -162,296 +337,1392 @@ export class TodoView {
   }
 
   private updateQuickTimePill(): void {
-    const rem = this.buildQuickPresetReminder();
-    this.timePillBtn.classList.toggle("is-none", rem === null);
-    if (rem === null) {
-      this.timePillBtn.innerHTML = `<span>不提醒</span>`;
-      return;
+    const showTimePill = this.currentHorizon === "day";
+    this.timePillBtn.classList.toggle("hidden", !showTimePill);
+
+    const today = todayDayKey();
+    if (this.currentHorizon === "day") {
+      const h = formatDayHeader(this.viewedDay, today);
+      this.input.maxLength = MAX_TEXT_LENGTH;
+      this.input.placeholder =
+        this.viewedDay === today ? "写下今日计划，回车添加" : `提前规划「${h.title}」，回车添加`;
+    } else if (this.currentHorizon === "week") {
+      const h = formatWeekHeader(this.viewedWeek, today);
+      this.input.maxLength = MAX_TEXT_LENGTH;
+      this.input.placeholder = `添加到「${h.title}」规划，回车创建`;
+    } else if (this.currentHorizon === "month") {
+      const h = formatMonthHeader(this.viewedMonth, today);
+      this.input.maxLength = MAX_TEXT_LENGTH;
+      this.input.placeholder = `添加到「${h.title}」目标与事项，回车创建`;
+    } else if (this.currentHorizon === "memo") {
+      this.input.maxLength = MAX_MEMO_LENGTH;
+      this.input.placeholder = "随手记一句碎碎念，回车入流（不进待办）";
+    } else {
+      this.input.maxLength = MAX_TEXT_LENGTH;
+      this.input.placeholder = "记下要做的事（静置在待办池，不打扰今天）";
     }
-    const label =
-      this.quickPreset === "tonight"
-        ? "今晚 20:00"
-        : this.quickPreset === "tomorrow"
-          ? "明早 09:00"
-          : rem.time;
-    this.timePillBtn.innerHTML = `${icons.bell}<span>${label}</span>`;
+
+    if (!showTimePill) return;
+    let label: string;
+    const isOff = this.quickPreset === "none";
+    switch (this.quickPreset) {
+      case "15m":
+        label = "+15分";
+        break;
+      case "30m":
+        label = "+30分";
+        break;
+      case "1h":
+        label = "+1小时";
+        break;
+      case "tonight":
+        label = "今晚 20:00";
+        break;
+      case "tomorrow":
+        label = "明早 09:00";
+        break;
+      case "none":
+        label = "不提醒";
+        break;
+    }
+    this.timePillBtn.classList.toggle("is-off", isOff);
+    this.timePillBtn.innerHTML = `<span class="tp-icon">${icons.clock}</span><span>${label}</span><span class="tp-caret">${icons.chevronDown}</span>`;
+    this.timePopover.querySelectorAll<HTMLButtonElement>(".tp-item[data-preset]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.preset === this.quickPreset);
+    });
+  }
+
+  focusInput(): void {
+    this.input.focus();
+  }
+
+  ring(id: string): void {
+    this.ringing.set(id, Date.now() + RING_MS);
+    this.render();
+    window.setTimeout(() => {
+      if ((this.ringing.get(id) ?? 0) <= Date.now()) {
+        this.ringing.delete(id);
+        this.render();
+      }
+    }, RING_MS + 100);
   }
 
   // ---------------------------------------------------------------------------
-  // 渲染
+  // 主渲染入口
   // ---------------------------------------------------------------------------
 
   render(): void {
     const now = Date.now();
+    const today = todayDayKey(now);
+    const curWeek = weekKeyOfDay(today);
+    const curMonth = monthKeyOfDay(today);
+    const settings = this.opts.getSettings();
+    const activeMemos = this.store.activeMemos;
+    const tidy = evaluateMemoTidy(
+      activeMemos,
+      this.store.memoLastTidiedAt,
+      settings.memoTidyEnabled ?? true,
+      settings.memoTidyThreshold ?? 20,
+      settings.memoTidyMaxDays ?? 7,
+      settings.memoLastRemindedDay ?? "",
+      now,
+    );
+
+    // 1. 顶部清晰身份标头与周期导航
+    const showArrows =
+      this.currentHorizon === "day" || this.currentHorizon === "week" || this.currentHorizon === "month";
+    this.periodPrevBtn.classList.toggle("hidden", !showArrows);
+    this.periodNextBtn.classList.toggle("hidden", !showArrows);
+    this.periodSubtitleEl.classList.remove("is-warn");
+
+    if (this.currentHorizon === "day") {
+      const h = formatDayHeader(this.viewedDay, today);
+      this.periodTitleEl.textContent = h.title;
+      this.periodSubtitleEl.textContent =
+        this.viewedDay === today ? `${h.subtitle} · 习惯与今日执行` : `${h.subtitle} · 提前日规划`;
+      this.periodResetBtn.textContent = "回今天";
+      this.periodResetBtn.classList.toggle("hidden", this.viewedDay === today);
+    } else if (this.currentHorizon === "week") {
+      const h = formatWeekHeader(this.viewedWeek, today);
+      this.periodTitleEl.textContent = h.title;
+      this.periodSubtitleEl.textContent = `${h.subtitle} · 含本周内每日任务`;
+      this.periodResetBtn.textContent = "回本周";
+      this.periodResetBtn.classList.toggle("hidden", this.viewedWeek === curWeek);
+    } else if (this.currentHorizon === "month") {
+      const h = formatMonthHeader(this.viewedMonth, today);
+      this.periodTitleEl.textContent = h.title;
+      this.periodSubtitleEl.textContent = `${h.subtitle} · 含本月周/日任务`;
+      this.periodResetBtn.textContent = "回本月";
+      this.periodResetBtn.classList.toggle("hidden", this.viewedMonth === curMonth);
+    } else if (this.currentHorizon === "memo") {
+      this.periodTitleEl.textContent = "碎碎念";
+      if (tidy.needsTidy) {
+        this.periodSubtitleEl.textContent = `未收纳 ${tidy.activeCount} / ${tidy.threshold} 条 · 建议收纳`;
+        this.periodSubtitleEl.classList.add("is-warn");
+      } else {
+        this.periodSubtitleEl.textContent = `未收纳 ${tidy.activeCount} / ${tidy.threshold} 条 · 随手记，定期收纳`;
+      }
+      this.periodResetBtn.classList.add("hidden");
+    } else {
+      this.periodTitleEl.textContent = this.backlogMode === "backlog" ? "待办池" : "全部待办";
+      this.periodSubtitleEl.textContent =
+        this.backlogMode === "backlog" ? "未排期事项，不催办不变红" : "跨周期全部任务总览";
+      this.periodResetBtn.classList.add("hidden");
+    }
+
+    // 2. 五视图 Tab 计数与收纳提醒角标
+    const todayData = this.store.dayViewData(today, now);
+    const curWeekData = this.store.weekViewData(curWeek, curWeek);
+    const curMonthData = this.store.monthViewData(curMonth, curMonth);
+    const backlogCnt = this.store.backlogPendingCount;
+
+    this.tabDayBtn.classList.toggle("active", this.currentHorizon === "day");
+    this.tabWeekBtn.classList.toggle("active", this.currentHorizon === "week");
+    this.tabMonthBtn.classList.toggle("active", this.currentHorizon === "month");
+    this.tabBacklogBtn.classList.toggle("active", this.currentHorizon === "backlog");
+    this.tabMemoBtn.classList.toggle("active", this.currentHorizon === "memo");
+
+    this.tabDayCountEl.textContent = String(todayData.pendingCount);
+    this.tabWeekCountEl.textContent = String(curWeekData.pendingCount);
+    this.tabMonthCountEl.textContent = String(curMonthData.pendingCount);
+    this.tabBacklogCountEl.textContent = String(backlogCnt);
+    this.tabMemoCountEl.textContent = String(activeMemos.length);
+    this.tabMemoDotEl.classList.toggle("hidden", !tidy.needsTidy);
+
     this.updateQuickTimePill();
 
-    const cats = this.store.categories;
+    // 3. 分类过滤器有效性检查
     if (
-      this.selectedCategoryFilter !== null &&
+      this.selectedCategoryFilter &&
       this.selectedCategoryFilter !== "__inbox__" &&
-      !cats.some((c) => c.id === this.selectedCategoryFilter)
+      !this.store.categories.some((c) => c.id === this.selectedCategoryFilter)
     ) {
       this.selectedCategoryFilter = null;
     }
 
-    const pastCarryover = this.store.pastCarryover;
-    const todayOnly = this.store.todayOnly;
-    const allPending = this.store.allPending;
-    const todayTotal = pastCarryover.length + todayOnly.length;
-
-    this.tabTodayCountEl.textContent = String(todayTotal);
-    this.tabAllCountEl.textContent = String(allPending.length);
-    this.tabTodayBtn.classList.toggle("active", this.currentTab === "today");
-    this.tabAllBtn.classList.toggle("active", this.currentTab === "all");
-
-    if (this.currentTab === "today") {
-      this.renderTodayTab(pastCarryover, todayOnly, allPending.length, now);
+    if (this.currentHorizon === "day") {
       this.doneSection.classList.add("hidden");
+      this.renderDayView(today, now);
+    } else if (this.currentHorizon === "week") {
+      this.doneSection.classList.add("hidden");
+      this.renderWeekView(today, curWeek, now);
+    } else if (this.currentHorizon === "month") {
+      this.doneSection.classList.add("hidden");
+      this.renderMonthView(today, curMonth, now);
+    } else if (this.currentHorizon === "memo") {
+      this.doneSection.classList.add("hidden");
+      this.renderMemoView(today, now);
     } else {
-      this.renderAllTab(now);
+      this.renderBacklogView(today, now);
     }
   }
 
-  private renderTodayTab(pastCarryover: Todo[], todayOnly: Todo[], allPendingCount: number, now: number): void {
-    const frag = document.createDocumentFragment();
+  // ---------------------------------------------------------------------------
+  // 1. 日视图（今日 / 明天 / 任意日 + 每日习惯条 + 往日遗留）
+  // ---------------------------------------------------------------------------
 
-    // Zone 1: 往日遗留（左侧 2.5px 朱红竖轨 + 极微弱暖红纸面）
-    if (pastCarryover.length > 0) {
+  private renderDayView(today: string, now: number): void {
+    const frag = document.createDocumentFragment();
+    const isToday = this.viewedDay === today;
+    const data = this.store.dayViewData(this.viewedDay, now);
+
+    // A. 每日习惯区
+    frag.append(this.buildHabitStrip(this.viewedDay, today));
+
+    // B. 往日遗留（仅在查看今天时展示）
+    if (isToday && data.carryover.length > 0) {
       const zone = document.createElement("section");
-      zone.className = "zone";
+      zone.className = "zone-section";
 
       const head = document.createElement("div");
-      head.className = "zone-header is-carryover";
-      head.innerHTML = `<span class="zone-dot"></span><span class="zone-title">往日遗留</span><span class="zone-count">${pastCarryover.length}</span>`;
-      zone.append(head);
+      head.className = "zone-header carryover";
+      head.innerHTML = `<span class="zone-dot danger"></span><span class="zone-title">往日遗留</span><span class="zone-count">${data.carryover.length}</span>`;
+
+      const bulk = document.createElement("span");
+      bulk.className = "zone-bulk-actions";
+      const pushAll = document.createElement("button");
+      pushAll.type = "button";
+      pushAll.className = "mini-pill primary";
+      pushAll.textContent = "全顺延今天";
+      pushAll.addEventListener("click", () => {
+        const n = this.store.batchSetPlan(
+          data.carryover.map((t) => t.id),
+          "day",
+          today,
+        );
+        if (n > 0) toast(`已将 ${n} 项顺延到今天`, 2000);
+      });
+      const backAll = document.createElement("button");
+      backAll.type = "button";
+      backAll.className = "mini-pill";
+      backAll.textContent = "退回待办";
+      backAll.addEventListener("click", () => {
+        const n = this.store.batchSetPlan(
+          data.carryover.map((t) => t.id),
+          "backlog",
+          null,
+        );
+        if (n > 0) toast(`已将 ${n} 项退回待办池`, 2000);
+      });
+      bulk.append(pushAll, backAll);
+      head.append(bulk);
 
       const sheet = document.createElement("ul");
-      sheet.className = "list paper-sheet carryover";
-      sheet.append(...pastCarryover.map((t) => this.renderItem(t, true, now)));
-      zone.append(sheet);
+      sheet.className = "list paper-sheet carryover-sheet";
+      for (const t of data.carryover) {
+        sheet.append(
+          this.renderTaskNode(t, {
+            today,
+            now,
+            childrenByParent: data.pendingRows.childrenByParent,
+            parentById: data.pendingRows.parentById,
+            showPlanBadge: false,
+            showCategory: true,
+          }),
+        );
+      }
+      zone.append(head, sheet);
       frag.append(zone);
     }
 
-    // Zone 2: 今日
-    const todayZone = document.createElement("section");
-    todayZone.className = "zone";
-    if (pastCarryover.length > 0) {
+    // C. 当日计划区
+    const dayZone = document.createElement("section");
+    dayZone.className = "zone-section";
+
+    if (isToday && data.carryover.length > 0) {
       const head = document.createElement("div");
-      head.className = "zone-header is-today";
-      head.innerHTML = `<span class="zone-dot"></span><span class="zone-title">今日</span><span class="zone-count">${todayOnly.length}</span>`;
-      todayZone.append(head);
+      head.className = "zone-header";
+      head.innerHTML = `<span class="zone-dot pine"></span><span class="zone-title">今日计划</span><span class="zone-count">${data.pendingRows.topLevel.length}</span>`;
+      dayZone.append(head);
     }
 
-    if (todayOnly.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "paper-sheet empty-box";
-      const title = document.createElement("div");
-      title.className = "empty-title";
-      title.textContent = pastCarryover.length > 0 ? "今日暂无新增到期事项" : "今日待办已清空";
-      empty.append(title);
-
-      if (pastCarryover.length === 0 && allPendingCount > 0) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "link-btn accent active-only";
-        btn.textContent = `查看全部 ${allPendingCount} 项待办 →`;
-        btn.addEventListener("click", () => {
-          this.currentTab = "all";
-          this.render();
-        });
-        empty.append(btn);
-      }
-      todayZone.append(empty);
+    if (data.pendingRows.topLevel.length === 0) {
+      const h = formatDayHeader(this.viewedDay, today);
+      dayZone.append(
+        this.buildEmptyCard(
+          isToday
+            ? data.carryover.length > 0
+              ? "今日暂无新增计划"
+              : "今日计划已清空"
+            : `${h.title}暂无排期`,
+          isToday
+            ? "在上方写下今天要做的事，或去「本周」挑选任务推到今天。"
+            : "在上方直接输入即可提前安排到这一天。",
+          isToday ? "去本周挑任务" : null,
+          () => this.switchHorizon("week"),
+        ),
+      );
     } else {
       const sheet = document.createElement("ul");
       sheet.className = "list paper-sheet";
-      sheet.append(...todayOnly.map((t) => this.renderItem(t, true, now)));
-      todayZone.append(sheet);
+      for (const t of data.pendingRows.topLevel) {
+        sheet.append(
+          this.renderTaskNode(t, {
+            today,
+            now,
+            childrenByParent: data.pendingRows.childrenByParent,
+            parentById: data.pendingRows.parentById,
+            showPlanBadge: false,
+            showCategory: true,
+          }),
+        );
+      }
+      dayZone.append(sheet);
+    }
+    frag.append(dayZone);
+
+    // D. 当日已完成折叠区
+    if (data.doneRows.topLevel.length > 0) {
+      frag.append(this.buildPeriodDoneSection(data.doneRows.topLevel, today, now, data.doneRows.childrenByParent, data.doneRows.parentById));
     }
 
-    frag.append(todayZone);
     this.listRoot.replaceChildren(frag);
   }
 
-  private renderAllTab(now: number): void {
+  private buildHabitStrip(dayKey: string, today: string): HTMLElement {
+    const summary = habitDaySummary(this.store.habits, dayKey);
+    const card = document.createElement("section");
+    card.className = "habit-strip-card";
+
+    const head = document.createElement("div");
+    head.className = "habit-strip-head";
+
+    const leftBtn = document.createElement("button");
+    leftBtn.type = "button";
+    leftBtn.className = "habit-strip-toggle";
+    const allMet = summary.totalCount > 0 && summary.completedCount === summary.totalCount;
+    leftBtn.innerHTML = `<span class="habit-strip-title">每日习惯</span>${
+      summary.totalCount > 0
+        ? `<span class="habit-ratio ${allMet ? "is-all-done" : ""}">${summary.completedCount}/${summary.totalCount}${allMet ? " ✓" : ""}</span>`
+        : ""
+    }`;
+    leftBtn.addEventListener("click", () => {
+      if (summary.totalCount === 0) {
+        this.opts.openHabits(true);
+      } else {
+        this.habitsCollapsed = !this.habitsCollapsed;
+        this.render();
+      }
+    });
+
+    const right = document.createElement("div");
+    right.className = "habit-strip-actions";
+    const mgrBtn = document.createElement("button");
+    mgrBtn.type = "button";
+    mgrBtn.className = "mini-pill";
+    mgrBtn.textContent = summary.totalCount === 0 ? "+ 新建习惯" : "管理";
+    mgrBtn.addEventListener("click", () => this.opts.openHabits(summary.totalCount === 0));
+    right.append(mgrBtn);
+    head.append(leftBtn, right);
+    card.append(head);
+
+    if (summary.totalCount > 0 && !this.habitsCollapsed) {
+      const chips = document.createElement("div");
+      chips.className = "habit-chips-wrap";
+      for (const h of summary.scheduled) {
+        const done = isHabitDoneOnDay(h, dayKey);
+        const status = habitStatusChip(h, dayKey);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `habit-chip color-${h.color || "pine"}`;
+        if (done) btn.classList.add("is-done");
+        else if (status.met) btn.classList.add("is-week-met");
+        btn.title = dayKey === today ? "点击打卡" : `点击切换 ${dayKey} 打卡状态`;
+
+        btn.innerHTML = `<span class="habit-chip-check">${icons.check}</span><span class="habit-chip-name"></span><span class="habit-chip-meta"></span>`;
+        btn.querySelector(".habit-chip-name")!.textContent = h.name;
+        btn.querySelector(".habit-chip-meta")!.textContent = status.text;
+        btn.addEventListener("click", () => {
+          this.store.toggleHabitCheck(h.id, dayKey);
+        });
+        chips.append(btn);
+      }
+      card.append(chips);
+    }
+
+    return card;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. 周视图（继续显示本周所有日任务 + 上周未完成提示条 + 进度条）
+  // ---------------------------------------------------------------------------
+
+  private renderWeekView(today: string, curWeek: string, now: number): void {
     const frag = document.createDocumentFragment();
-    const cats = this.store.categories;
+    const data = this.store.weekViewData(this.viewedWeek, curWeek);
+    const h = formatWeekHeader(this.viewedWeek, today);
 
-    // 分类胶囊条
-    const strip = document.createElement("div");
-    strip.className = "cat-strip";
-    strip.append(
-      this.renderCategoryPill(null, "全部"),
-      this.renderCategoryPill("__inbox__", "收集箱"),
-      ...cats.map((c) => this.renderCategoryPill(c.id, c.name)),
-    );
+    // 进度条
+    if (data.totalCount > 0) {
+      frag.append(this.buildHorizonProgressBar(`${h.title}推进`, data.doneCount, data.totalCount));
+    }
 
-    const addCatBtn = document.createElement("button");
-    addCatBtn.type = "button";
-    addCatBtn.className = "cat-pill cat-add active-only";
-    addCatBtn.innerHTML = `${icons.plus}<span>分类</span>`;
-    addCatBtn.addEventListener("click", () => this.startInlineNewCategory(addCatBtn));
-    strip.append(addCatBtn);
-    frag.append(strip);
+    // 上周未完成提示条
+    if (data.rollovers.length > 0) {
+      frag.append(
+        this.buildRolloverZone("上周未完成", data.rollovers, "全转本周", () => {
+          const n = this.store.batchSetPlan(
+            data.rollovers.map((t) => t.id),
+            "week",
+            curWeek,
+          );
+          if (n > 0) toast(`已将 ${n} 项转入本周`, 2000);
+        }, today, now, data.pendingRows.childrenByParent, data.pendingRows.parentById),
+      );
+    }
 
-    // 未完成列表
-    const pending = this.store.pendingByFilter(this.selectedCategoryFilter);
-    if (pending.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "paper-sheet empty-box";
-      empty.innerHTML = `<div class="empty-title">暂无未完成待办</div>`;
-      frag.append(empty);
+    // 本周待办列表
+    if (data.pendingRows.topLevel.length === 0) {
+      frag.append(
+        this.buildEmptyCard(
+          `${h.title}暂无待办`,
+          "在上方输入即可添加到本周；也可以去「本月」或「待办」把任务推入本周。",
+          "去本月挑任务",
+          () => this.switchHorizon("month"),
+        ),
+      );
     } else {
       const sheet = document.createElement("ul");
       sheet.className = "list paper-sheet";
-      const showCat = this.selectedCategoryFilter === null;
-      sheet.append(...pending.map((t) => this.renderItem(t, showCat, now)));
+      for (const t of data.pendingRows.topLevel) {
+        sheet.append(
+          this.renderTaskNode(t, {
+            today,
+            now,
+            childrenByParent: data.pendingRows.childrenByParent,
+            parentById: data.pendingRows.parentById,
+            showPlanBadge: t.planScope === "day",
+            showCategory: true,
+          }),
+        );
+      }
+      frag.append(sheet);
+    }
+
+    if (data.doneRows.topLevel.length > 0) {
+      frag.append(this.buildPeriodDoneSection(data.doneRows.topLevel, today, now, data.doneRows.childrenByParent, data.doneRows.parentById));
+    }
+
+    this.listRoot.replaceChildren(frag);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. 月视图（继续显示本月周/日任务 + 上月未完成提示条 + 进度条）
+  // ---------------------------------------------------------------------------
+
+  private renderMonthView(today: string, curMonth: string, now: number): void {
+    const frag = document.createDocumentFragment();
+    const data = this.store.monthViewData(this.viewedMonth, curMonth);
+    const h = formatMonthHeader(this.viewedMonth, today);
+
+    if (data.totalCount > 0) {
+      frag.append(this.buildHorizonProgressBar(`${h.title}推进`, data.doneCount, data.totalCount));
+    }
+
+    if (data.rollovers.length > 0) {
+      frag.append(
+        this.buildRolloverZone("上月未完成", data.rollovers, "全转本月", () => {
+          const n = this.store.batchSetPlan(
+            data.rollovers.map((t) => t.id),
+            "month",
+            curMonth,
+          );
+          if (n > 0) toast(`已将 ${n} 项转入本月`, 2000);
+        }, today, now, data.pendingRows.childrenByParent, data.pendingRows.parentById),
+      );
+    }
+
+    if (data.pendingRows.topLevel.length === 0) {
+      frag.append(
+        this.buildEmptyCard(
+          `${h.title}暂无规划`,
+          "写下这个月的重点目标，点开即可拆分子任务并分配到本周或具体某天。",
+          "去待办池看看",
+          () => this.switchHorizon("backlog"),
+        ),
+      );
+    } else {
+      const sheet = document.createElement("ul");
+      sheet.className = "list paper-sheet";
+      for (const t of data.pendingRows.topLevel) {
+        sheet.append(
+          this.renderTaskNode(t, {
+            today,
+            now,
+            childrenByParent: data.pendingRows.childrenByParent,
+            parentById: data.pendingRows.parentById,
+            showPlanBadge: t.planScope === "day" || t.planScope === "week",
+            showCategory: true,
+          }),
+        );
+      }
+      frag.append(sheet);
+    }
+
+    if (data.doneRows.topLevel.length > 0) {
+      frag.append(this.buildPeriodDoneSection(data.doneRows.topLevel, today, now, data.doneRows.childrenByParent, data.doneRows.parentById));
+    }
+
+    this.listRoot.replaceChildren(frag);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. 待办池 / 全部视图（未排期 vs 全部 + 分类胶囊 + 已完成）
+  // ---------------------------------------------------------------------------
+
+  private renderBacklogView(today: string, now: number): void {
+    const frag = document.createDocumentFragment();
+
+    // 顶部筛选栏：未排期 / 全部 + 分类胶囊
+    const topStrip = document.createElement("div");
+    topStrip.className = "backlog-toolbar";
+
+    const modeSeg = document.createElement("div");
+    modeSeg.className = "seg-group compact";
+    for (const [m, label] of [
+      ["backlog", "未排期"],
+      ["all", "全部"],
+    ] as const) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "seg-btn";
+      b.classList.toggle("active", this.backlogMode === m);
+      b.textContent = label;
+      b.addEventListener("click", () => {
+        this.backlogMode = m;
+        this.render();
+      });
+      modeSeg.append(b);
+    }
+
+    const catRow = document.createElement("div");
+    catRow.className = "cat-strip";
+    catRow.append(
+      this.makeFilterPill("全部", this.selectedCategoryFilter === null, () => {
+        this.selectedCategoryFilter = null;
+        this.render();
+      }),
+      this.makeFilterPill("收集箱", this.selectedCategoryFilter === "__inbox__", () => {
+        this.selectedCategoryFilter = "__inbox__";
+        this.render();
+      }),
+    );
+    for (const cat of this.store.categories) {
+      const pill = this.makeFilterPill(cat.name, this.selectedCategoryFilter === cat.id, () => {
+        this.selectedCategoryFilter = cat.id;
+        this.render();
+      });
+      pill.title = "点击筛选，双击重命名，右键删除";
+      pill.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        this.startRenameCategory(pill, cat.id, cat.name);
+      });
+      pill.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        const n = this.store.countInCategory(cat.id);
+        const msg = n > 0 ? `删除分类「${cat.name}」？其中的 ${n} 条待办会移入收集箱。` : `删除分类「${cat.name}」？`;
+        void this.opts.confirmAction(msg).then((ok) => {
+          if (ok) this.store.deleteCategory(cat.id);
+        });
+      });
+      catRow.append(pill);
+    }
+
+    const addCatBtn = document.createElement("button");
+    addCatBtn.type = "button";
+    addCatBtn.className = "cat-add-pill";
+    addCatBtn.innerHTML = `${icons.plus}<span>分类</span>`;
+    addCatBtn.addEventListener("click", () => this.openInlineNewCategory(addCatBtn));
+    catRow.append(addCatBtn);
+
+    topStrip.append(modeSeg, catRow);
+    frag.append(topStrip);
+
+    const data = this.store.backlogViewData(this.backlogMode, this.selectedCategoryFilter);
+    if (data.pendingRows.topLevel.length === 0) {
+      frag.append(
+        this.buildEmptyCard(
+          this.backlogMode === "backlog" ? "待办池为空" : "暂无未完成待办",
+          "把以后想做的事随手记在这里，不会污染今日，随时可一键排入本月、本周或今日。",
+          null,
+          () => {},
+        ),
+      );
+    } else {
+      const sheet = document.createElement("ul");
+      sheet.className = "list paper-sheet";
+      for (const t of data.pendingRows.topLevel) {
+        sheet.append(
+          this.renderTaskNode(t, {
+            today,
+            now,
+            childrenByParent: data.pendingRows.childrenByParent,
+            parentById: data.pendingRows.parentById,
+            showPlanBadge: this.backlogMode === "all",
+            showCategory: this.selectedCategoryFilter === null,
+          }),
+        );
+      }
       frag.append(sheet);
     }
 
     this.listRoot.replaceChildren(frag);
 
-    // 已完成折叠区
-    const done = this.store.doneByFilter(this.selectedCategoryFilter);
-    const showDone = this.opts.getShowDone();
+    // 底部已完成折叠区
+    const done = data.doneList;
     this.doneSection.classList.toggle("hidden", done.length === 0);
-    this.doneToggle.textContent = `已完成 ${done.length} ${showDone ? "▾" : "▸"}`;
-    this.doneList.classList.toggle("hidden", !showDone);
-    this.doneList.replaceChildren(...(showDone ? done.slice(0, 60).map((t) => this.renderItem(t, false, now)) : []));
+    if (done.length > 0) {
+      const expanded = this.opts.getShowDone();
+      this.doneToggle.textContent = `${expanded ? "▾" : "▸"} 已完成 (${done.length})`;
+      this.doneList.classList.toggle("hidden", !expanded);
+      this.clearDoneBtn.classList.toggle("hidden", !expanded);
+      if (expanded) {
+        this.doneList.replaceChildren(
+          ...done.slice(0, 60).map((t) =>
+            this.renderTaskNode(t, {
+              today,
+              now,
+              childrenByParent: new Map(),
+              parentById: new Map(),
+              showPlanBadge: false,
+              showCategory: false,
+            }),
+          ),
+        );
+      }
+    }
   }
 
-  private renderCategoryPill(filterValue: string | null, label: string): HTMLButtonElement {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "cat-pill";
-    btn.classList.toggle("active", this.selectedCategoryFilter === filterValue);
-    btn.textContent = label;
-    btn.addEventListener("click", () => {
-      this.selectedCategoryFilter = filterValue;
+    // 5. 碎碎念视图（时间流 + 膨胀/周期收纳提醒 + 单条收纳归档 + 转待办）
+  private renderMemoView(today: string, now: number): void {
+    const frag = document.createDocumentFragment();
+    const settings = this.opts.getSettings();
+    const active = this.store.activeMemos;
+    const archived = this.store.archivedMemos;
+    const tidy = evaluateMemoTidy(
+      active,
+      this.store.memoLastTidiedAt,
+      settings.memoTidyEnabled ?? true,
+      settings.memoTidyThreshold ?? 20,
+      settings.memoTidyMaxDays ?? 7,
+      settings.memoLastRemindedDay ?? "",
+      now,
+    );
+
+    // 收纳提醒横幅（超阈值或超过设定天数时展示）
+    if (tidy.needsTidy && !tidy.snoozedToday) {
+      const banner = document.createElement("section");
+      banner.className = "memo-tidy-banner";
+
+      const info = document.createElement("div");
+      info.className = "memo-tidy-info";
+      const tEl = document.createElement("div");
+      tEl.className = "memo-tidy-title";
+      tEl.textContent = tidy.bannerTitle;
+      const sEl = document.createElement("div");
+      sEl.className = "memo-tidy-sub";
+      sEl.textContent = tidy.bannerSubtitle;
+      info.append(tEl, sEl);
+
+      const btns = document.createElement("div");
+      btns.className = "memo-tidy-actions";
+
+      const tidyAllBtn = document.createElement("button");
+      tidyAllBtn.type = "button";
+      tidyAllBtn.className = "mini-pill primary";
+      tidyAllBtn.textContent = "全部收纳";
+      tidyAllBtn.addEventListener("click", () => {
+        void this.opts.confirmAction(`将当前 ${active.length} 条碎碎念全部收纳归档？`).then((ok) => {
+          if (ok) {
+            const n = this.store.archiveAllActiveMemos();
+            toast(`已收纳 ${n} 条碎碎念`, 2000);
+          }
+        });
+      });
+
+      const snoozeBtn = document.createElement("button");
+      snoozeBtn.type = "button";
+      snoozeBtn.className = "mini-pill";
+      snoozeBtn.textContent = "今天先不理";
+      snoozeBtn.addEventListener("click", () => {
+        this.opts.snoozeMemoTidyToday(today);
+        toast("今日已暂停收纳提醒", 1800);
+      });
+
+      const cfgBtn = document.createElement("button");
+      cfgBtn.type = "button";
+      cfgBtn.className = "mini-pill";
+      cfgBtn.textContent = "调阈值";
+      cfgBtn.addEventListener("click", () => this.opts.openSettings());
+
+      btns.append(tidyAllBtn, snoozeBtn, cfgBtn);
+      banner.append(info, btns);
+      frag.append(banner);
+    }
+
+    // 活跃碎碎念流（无勾选框，纯文字+时间戳+清晰文字动作）
+    if (active.length === 0) {
+      frag.append(
+        this.buildEmptyCard(
+          "还没有未收纳的碎碎念",
+          "在上方随手记下灵光一现、吐槽或摘录；满 " +
+            `${tidy.threshold} 条` +
+            (tidy.maxDays > 0 ? `或满 ${tidy.maxDays} 天` : "") +
+            "时会自动提醒你整理收纳。",
+          null,
+          () => {},
+        ),
+      );
+    } else {
+      const list = document.createElement("div");
+      list.className = "memo-stream";
+      for (const m of active) {
+        list.append(this.renderMemoCard(m, now, false));
+      }
+      frag.append(list);
+    }
+
+    // 已收纳（归档）折叠区
+    if (archived.length > 0) {
+      const archSec = document.createElement("section");
+      archSec.className = "period-done-section";
+
+      const head = document.createElement("div");
+      head.className = "done-header";
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "link-btn";
+      toggle.textContent = `${this.showArchivedMemos ? "▾" : "▸"} 已收纳归档 (${archived.length})`;
+      toggle.addEventListener("click", () => {
+        this.showArchivedMemos = !this.showArchivedMemos;
+        this.render();
+      });
+
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "link-btn";
+      clearBtn.textContent = "清空已收纳";
+      clearBtn.classList.toggle("hidden", !this.showArchivedMemos);
+      clearBtn.addEventListener("click", () => {
+        void this.opts.confirmAction(`彻底清空 ${archived.length} 条已收纳的碎碎念？`).then((ok) => {
+          if (ok) {
+            const n = this.store.clearArchivedMemos();
+            toast(`已清空 ${n} 条归档`, 1800);
+          }
+        });
+      });
+
+      head.append(toggle, clearBtn);
+      archSec.append(head);
+
+      if (this.showArchivedMemos) {
+        const archList = document.createElement("div");
+        archList.className = "memo-stream is-archived";
+        for (const m of archived.slice(0, 80)) {
+          archList.append(this.renderMemoCard(m, now, true));
+        }
+        archSec.append(archList);
+      }
+      frag.append(archSec);
+    }
+
+    this.listRoot.replaceChildren(frag);
+  }
+
+  private renderMemoCard(m: Memo, now: number, archived: boolean): HTMLElement {
+    const card = document.createElement("article");
+    card.className = "memo-card";
+    if (archived) card.classList.add("is-archived");
+
+    const content = document.createElement("div");
+    content.className = "memo-content";
+    content.textContent = m.content;
+    if (!archived) {
+      content.title = "双击修改内容";
+      content.addEventListener("dblclick", () => this.startInlineMemoEdit(content, m.id, m.content));
+    }
+
+    const foot = document.createElement("div");
+    foot.className = "memo-foot";
+
+    const timeEl = document.createElement("span");
+    timeEl.className = "memo-time";
+    timeEl.textContent = archived && m.archivedAt
+      ? `收纳于 ${formatMemoTime(m.archivedAt, now)}`
+      : formatMemoTime(m.createdAt, now);
+
+    const actions = document.createElement("div");
+    actions.className = "memo-actions";
+
+    if (!archived) {
+      const tidyBtn = document.createElement("button");
+      tidyBtn.type = "button";
+      tidyBtn.className = "mini-pill primary";
+      tidyBtn.textContent = "收纳";
+      tidyBtn.title = "归档这条碎碎念";
+      tidyBtn.addEventListener("click", () => {
+        this.store.archiveMemo(m.id);
+        toast("已收纳归档", 1400);
+      });
+
+      const toTodoBtn = document.createElement("button");
+      toTodoBtn.type = "button";
+      toTodoBtn.className = "mini-pill";
+      toTodoBtn.textContent = "转待办";
+      toTodoBtn.title = "转为待办池事项并收纳此条";
+      toTodoBtn.addEventListener("click", () => {
+        this.store.convertMemoToTodo(m.id, "backlog", null);
+        toast("已转为待办池事项并收纳", 2000);
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "mini-pill subtle-danger";
+      delBtn.textContent = "删除";
+      delBtn.addEventListener("click", () => this.store.removeMemo(m.id));
+
+      actions.append(tidyBtn, toTodoBtn, delBtn);
+    } else {
+      const restoreBtn = document.createElement("button");
+      restoreBtn.type = "button";
+      restoreBtn.className = "mini-pill";
+      restoreBtn.textContent = "恢复";
+      restoreBtn.addEventListener("click", () => {
+        this.store.unarchiveMemo(m.id);
+        toast("已恢复到碎碎念", 1500);
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "mini-pill subtle-danger";
+      delBtn.textContent = "删除";
+      delBtn.addEventListener("click", () => this.store.removeMemo(m.id));
+
+      actions.append(restoreBtn, delBtn);
+    }
+
+    foot.append(timeEl, actions);
+    card.append(content, foot);
+    return card;
+  }
+
+  private startInlineMemoEdit(el: HTMLElement, id: string, current: string): void {
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "inline-edit";
+    input.value = current;
+    input.maxLength = MAX_MEMO_LENGTH;
+    el.replaceWith(input);
+    input.focus();
+    input.select();
+
+    let finished = false;
+    const finish = (save: boolean) => {
+      if (finished) return;
+      finished = true;
+      if (save) this.store.updateMemo(id, input.value);
+      else this.render();
+    };
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") finish(true);
+      else if (e.key === "Escape") {
+        e.stopPropagation();
+        finish(false);
+      }
+    });
+    input.addEventListener("blur", () => finish(true));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 公共渲染部件：进度条 / 跨周期提示 / 任务行 + 两层子任务 / 快捷排期弹层
+  // ---------------------------------------------------------------------------
+
+  private buildHorizonProgressBar(label: string, done: number, total: number): HTMLElement {
+    const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+    const bar = document.createElement("div");
+    bar.className = "horizon-progress";
+    bar.innerHTML = `<div class="hp-top"><span class="hp-label">${label}</span><span class="hp-stat">${done} / ${total}</span></div><div class="hp-track"><div class="hp-fill" style="width:${pct}%"></div></div>`;
+    return bar;
+  }
+
+  private buildRolloverZone(
+    title: string,
+    items: Todo[],
+    promoteLabel: string,
+    onPromoteAll: () => void,
+    today: string,
+    now: number,
+    childrenByParent: Map<string, Todo[]>,
+    parentById: Map<string, Todo>,
+  ): HTMLElement {
+    const zone = document.createElement("section");
+    zone.className = "zone-section";
+
+    const head = document.createElement("div");
+    head.className = "zone-header rollover";
+    head.innerHTML = `<span class="zone-dot amber"></span><span class="zone-title">${title}</span><span class="zone-count">${items.length}</span>`;
+
+    const bulk = document.createElement("span");
+    bulk.className = "zone-bulk-actions";
+
+    const promoteBtn = document.createElement("button");
+    promoteBtn.type = "button";
+    promoteBtn.className = "mini-pill primary";
+    promoteBtn.textContent = promoteLabel;
+    promoteBtn.addEventListener("click", onPromoteAll);
+
+    const backBtn = document.createElement("button");
+    backBtn.type = "button";
+    backBtn.className = "mini-pill";
+    backBtn.textContent = "退回待办";
+    backBtn.addEventListener("click", () => {
+      const n = this.store.batchSetPlan(
+        items.map((t) => t.id),
+        "backlog",
+        null,
+      );
+      if (n > 0) toast(`已将 ${n} 项退回待办池`, 2000);
+    });
+
+    bulk.append(promoteBtn, backBtn);
+    head.append(bulk);
+
+    const sheet = document.createElement("ul");
+    sheet.className = "list paper-sheet rollover-sheet";
+    for (const t of items) {
+      sheet.append(
+        this.renderTaskNode(t, {
+          today,
+          now,
+          childrenByParent,
+          parentById,
+          showPlanBadge: true,
+          showCategory: true,
+        }),
+      );
+    }
+    zone.append(head, sheet);
+    return zone;
+  }
+
+  private buildPeriodDoneSection(
+    doneItems: Todo[],
+    today: string,
+    now: number,
+    childrenByParent: Map<string, Todo[]>,
+    parentById: Map<string, Todo>,
+  ): HTMLElement {
+    const sec = document.createElement("section");
+    sec.className = "period-done-section";
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "link-btn";
+    toggle.textContent = `${this.showPeriodDone ? "▾" : "▸"} 本周期已完成 (${doneItems.length})`;
+    toggle.addEventListener("click", () => {
+      this.showPeriodDone = !this.showPeriodDone;
       this.render();
     });
-    // 右键自定义分类原地行内重命名（清空回车则删除）
-    if (filterValue !== null && filterValue !== "__inbox__") {
-      btn.title = "点击筛选 · 右键行内重命名（清空回车删除）";
-      btn.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        this.startInlineManageCategory(btn, filterValue, label);
-      });
+    sec.append(toggle);
+
+    if (this.showPeriodDone) {
+      const ul = document.createElement("ul");
+      ul.className = "list paper-sheet dim";
+      for (const t of doneItems) {
+        ul.append(
+          this.renderTaskNode(t, {
+            today,
+            now,
+            childrenByParent,
+            parentById,
+            showPlanBadge: false,
+            showCategory: false,
+          }),
+        );
+      }
+      sec.append(ul);
     }
-    return btn;
+    return sec;
   }
 
-  private renderItem(t: Todo, showCategoryName: boolean, now: number): HTMLLIElement {
+  private buildEmptyCard(
+    title: string,
+    subtitle: string,
+    actionLabel: string | null,
+    onAction: () => void,
+  ): HTMLElement {
+    const box = document.createElement("div");
+    box.className = "empty-card";
+    const t = document.createElement("div");
+    t.className = "empty-title";
+    t.textContent = title;
+    const s = document.createElement("div");
+    s.className = "empty-sub";
+    s.textContent = subtitle;
+    box.append(t, s);
+    if (actionLabel) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "empty-action";
+      btn.textContent = actionLabel;
+      btn.addEventListener("click", onAction);
+      box.append(btn);
+    }
+    return box;
+  }
+
+  private renderTaskNode(
+    t: Todo,
+    ctx: {
+      today: string;
+      now: number;
+      childrenByParent: Map<string, Todo[]>;
+      parentById: Map<string, Todo>;
+      showPlanBadge: boolean;
+      showCategory: boolean;
+    },
+  ): HTMLLIElement {
     const li = document.createElement("li");
-    li.className = "item";
-    const isPast = !t.done && isPastCarryover(t, now);
-    const isFiredRed = !t.done && (isPast || (t.reminder !== null && isFiredOrOverdue(t.reminder, now)));
+    li.className = "task-node";
+    if (t.done) li.classList.add("done");
 
-    li.classList.toggle("is-done", t.done);
-    li.classList.toggle("is-red", isFiredRed);
-    li.classList.toggle("is-pinned", !t.done && !!t.pinned);
-    li.classList.toggle("ringing", this.ringing.has(t.id));
+    const subs = !t.parentId ? ctx.childrenByParent.get(t.id) ?? [] : [];
+    const hasSubs = subs.length > 0;
+    const isExpanded = !t.parentId && this.expandedParents.has(t.id);
 
-    // 勾选圆环
-    const isRecurringActive = !t.done && t.reminder !== null && t.reminder.repeat.kind !== "none";
+    const row = document.createElement("div");
+    row.className = "item";
+    if (t.done) row.classList.add("done");
+    if ((this.ringing.get(t.id) ?? 0) > ctx.now) row.classList.add("ringing");
+
+    const firedOrOverdue = !t.done && t.reminder !== null && isFiredOrOverdue(t.reminder, ctx.now);
+    const pastNoRem = !t.done && t.reminder === null && isPastCarryover(t, ctx.now);
+    const urgentRed = firedOrOverdue || pastNoRem;
+    if (urgentRed) row.classList.add("urgent");
+
+    // Checkbox
     const check = document.createElement("button");
     check.type = "button";
     check.className = "check";
-    check.title = t.done ? "标记为未完成" : isRecurringActive ? "完成本次并推进到下一次" : "标记为完成";
+    if (urgentRed) check.classList.add("urgent");
     check.innerHTML = icons.check;
+    check.title = t.done ? "标为未完成" : "标为完成";
     check.addEventListener("click", (e) => {
       e.stopPropagation();
       const res = this.store.toggle(t.id);
       if (res.advancedNextAt !== null && res.reminder) {
         toast(`已完成本次 · 下次 ${formatIn(res.advancedNextAt, res.reminder.timeZone)}`, 2600);
+      } else if (res.autoCompletedParent) {
+        toast(`子任务已全清，自动完成「${res.autoCompletedParent}」`, 2600);
       }
     });
 
-    // 主体
+    // Body
     const body = document.createElement("div");
-    body.className = "body";
+    body.className = "item-body";
+    body.addEventListener("click", () => this.opts.openEditor(t.id));
 
-    const titleRow = document.createElement("div");
-    titleRow.className = "title-row";
-    if (t.pinned && !t.done) {
-      const pinDot = document.createElement("span");
-      pinDot.className = "pin-dot";
-      pinDot.title = "置顶";
-      titleRow.append(pinDot);
-    }
+    const textRow = document.createElement("div");
+    textRow.className = "item-title-line";
 
     const text = document.createElement("span");
     text.className = "text";
     text.textContent = t.text;
-    text.title = "双击改文字 · 点击右侧按钮编辑详情";
     text.addEventListener("dblclick", (e) => {
       e.stopPropagation();
-      this.startInlineEdit(text, t);
+      this.startInlineEdit(text, t.id, t.text);
     });
-    titleRow.append(text);
-    body.append(titleRow);
+    textRow.append(text);
 
-    // 元信息行（提醒时间 / 往日未完成天数 / 分类名）
-    const catName = showCategoryName ? this.store.categoryName(t.categoryId) : null;
-    const pastUnscheduled = isPast && t.reminder === null ? pastUnscheduledLabel(t, now) : null;
-
-    if (t.reminder !== null || pastUnscheduled !== null || catName !== null) {
-      const meta = document.createElement("div");
-      meta.className = "meta";
-
-      if (t.reminder !== null) {
-        const remSpan = document.createElement("span");
-        remSpan.className = "meta-time";
-        remSpan.classList.toggle("is-red", isFiredRed);
-        remSpan.innerHTML = t.strongAlert ? icons.alarm : icons.bell;
-        remSpan.append(reminderSummary(t.reminder));
-        const hint = localHint(displayEpochMs(t.reminder), t.reminder.timeZone);
-        if (hint) remSpan.title = hint;
-        meta.append(remSpan);
-      } else if (pastUnscheduled !== null) {
-        const ageSpan = document.createElement("span");
-        ageSpan.className = "meta-time is-red";
-        ageSpan.textContent = pastUnscheduled;
-        meta.append(ageSpan);
-      }
-
-      if (catName !== null) {
-        const catSpan = document.createElement("span");
-        catSpan.className = "meta-cat";
-        catSpan.textContent = catName;
-        meta.append(catSpan);
-      }
-      body.append(meta);
+    // 若有子任务，标题右侧放紧凑进度胶囊（点击直接展开/收起）
+    if (hasSubs) {
+      const doneSub = subs.filter((s) => s.done).length;
+      const subPill = document.createElement("button");
+      subPill.type = "button";
+      subPill.className = "subtask-count-pill";
+      if (isExpanded) subPill.classList.add("is-open");
+      subPill.innerHTML = `<span>子项 ${doneSub}/${subs.length}</span><span class="sub-caret">${isExpanded ? icons.chevronUp : icons.chevronDown}</span>`;
+      subPill.title = isExpanded ? "收起子任务" : "展开子任务";
+      subPill.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (this.expandedParents.has(t.id)) this.expandedParents.delete(t.id);
+        else this.expandedParents.add(t.id);
+        this.render();
+      });
+      textRow.append(subPill);
     }
 
-    // 悬停动作（编辑详情 / 删除）
-    const detailBtn = iconButton(icons.edit, "编辑定时与详情", () => this.opts.openEditor(t.id), "item-btn");
-    const delBtn = iconButton(icons.close, "删除", () => this.store.remove(t.id), "item-btn danger-hover");
+    body.append(textRow);
 
-    li.append(check, body, detailBtn, delBtn);
+    // Meta line: parent breadcrumb / plan badge / category / reminder / pin
+    const metas: HTMLElement[] = [];
+
+    if (t.parentId) {
+      const parent = ctx.parentById.get(t.parentId);
+      if (parent) {
+        const crumb = document.createElement("span");
+        crumb.className = "meta-parent";
+        crumb.textContent = `↳ ${parent.text}`;
+        metas.push(crumb);
+      }
+    }
+
+    if (t.pinned && !t.done) {
+      const pinTag = document.createElement("span");
+      pinTag.className = "meta-pin";
+      pinTag.textContent = "置顶";
+      metas.push(pinTag);
+    }
+
+    if (ctx.showPlanBadge && !t.done) {
+      const badge = planBadgeLabel(t, ctx.today);
+      if (badge) {
+        const pTag = document.createElement("span");
+        pTag.className = "plan-tag";
+        if (badge === "今天") pTag.classList.add("is-today");
+        pTag.textContent = badge;
+        metas.push(pTag);
+      }
+    }
+
+    if (ctx.showCategory && t.categoryId) {
+      const name = this.store.categoryName(t.categoryId);
+      if (name) {
+        const catTag = document.createElement("span");
+        catTag.className = "meta-cat";
+        catTag.textContent = name;
+        metas.push(catTag);
+      }
+    }
+
+    if (t.reminder) {
+      const tag = document.createElement("span");
+      tag.className = "meta-rem";
+      if (firedOrOverdue) tag.classList.add("is-urgent");
+      const iconHtml = t.strongAlert ? icons.alarm : icons.bell;
+      tag.innerHTML = `<span class="meta-icon">${iconHtml}</span><span></span>`;
+      tag.querySelector("span:last-child")!.textContent = reminderSummary(t.reminder);
+      const hint = localHint(displayEpochMs(t.reminder), t.reminder.timeZone);
+      if (hint) tag.title = hint;
+      metas.push(tag);
+    } else if (pastNoRem) {
+      const tag = document.createElement("span");
+      tag.className = "meta-rem is-urgent";
+      tag.textContent = pastUnscheduledLabel(t, ctx.now);
+      metas.push(tag);
+    }
+
+    if (metas.length > 0) {
+      const metaRow = document.createElement("div");
+      metaRow.className = "item-meta";
+      metaRow.append(...metas);
+      body.append(metaRow);
+    }
+
+    // Hover quick actions: Plan / Subtask / Delete
+    const hoverActions = document.createElement("div");
+    hoverActions.className = "item-hover-actions";
+
+    if (!t.done) {
+      const planBtn = document.createElement("button");
+      planBtn.type = "button";
+      planBtn.className = "item-act";
+      planBtn.innerHTML = icons.calendar;
+      planBtn.title = "快捷排期（今天/明天/本周/本月/待办）";
+      planBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.openPlanPopover(t.id, planBtn);
+      });
+      hoverActions.append(planBtn);
+    }
+
+    if (!t.parentId && !t.done) {
+      const subBtn = document.createElement("button");
+      subBtn.type = "button";
+      subBtn.className = "item-act";
+      subBtn.innerHTML = icons.subtask;
+      subBtn.title = isExpanded ? "收起子任务" : "拆分子任务";
+      subBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (this.expandedParents.has(t.id)) {
+          this.expandedParents.delete(t.id);
+        } else {
+          this.expandedParents.add(t.id);
+        }
+        this.render();
+        window.requestAnimationFrame(() => {
+          const inp = this.listRoot.querySelector<HTMLInputElement>(`input[data-sub-input="${t.id}"]`);
+          inp?.focus();
+        });
+      });
+      hoverActions.append(subBtn);
+    }
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "item-act danger";
+    delBtn.innerHTML = icons.close;
+    delBtn.title = "删除";
+    delBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.store.remove(t.id);
+    });
+    hoverActions.append(delBtn);
+
+    row.append(check, body, hoverActions);
+    li.append(row);
+
+    // 展开的二层子任务抽屉
+    if (isExpanded) {
+      const drawer = document.createElement("div");
+      drawer.className = "subtask-drawer";
+
+      if (subs.length > 0) {
+        const subUl = document.createElement("ul");
+        subUl.className = "subtask-list";
+        for (const sub of subs) {
+          const subLi = document.createElement("li");
+          subLi.className = "subtask-row";
+          if (sub.done) subLi.classList.add("done");
+
+          const sChk = document.createElement("button");
+          sChk.type = "button";
+          sChk.className = "check tiny";
+          sChk.innerHTML = icons.check;
+          sChk.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const res = this.store.toggle(sub.id);
+            if (res.autoCompletedParent) {
+              toast(`子任务已全清，自动完成「${res.autoCompletedParent}」`, 2600);
+            }
+          });
+
+          const sText = document.createElement("span");
+          sText.className = "subtask-text";
+          sText.textContent = sub.text;
+          sText.addEventListener("click", () => this.opts.openEditor(sub.id));
+
+          const sRight = document.createElement("span");
+          sRight.className = "subtask-right";
+
+          const sBadge = planBadgeLabel(sub, ctx.today);
+          if (sBadge && !sub.done && (sub.planScope !== t.planScope || sub.planTarget !== t.planTarget)) {
+            const b = document.createElement("span");
+            b.className = "plan-tag small";
+            if (sBadge === "今天") b.classList.add("is-today");
+            b.textContent = sBadge;
+            sRight.append(b);
+          }
+
+          if (!sub.done) {
+            const sPlan = document.createElement("button");
+            sPlan.type = "button";
+            sPlan.className = "item-act tiny";
+            sPlan.innerHTML = icons.calendar;
+            sPlan.title = "为子任务单独排期";
+            sPlan.addEventListener("click", (e) => {
+              e.stopPropagation();
+              this.openPlanPopover(sub.id, sPlan);
+            });
+            sRight.append(sPlan);
+          }
+
+          const sDel = document.createElement("button");
+          sDel.type = "button";
+          sDel.className = "item-act tiny danger";
+          sDel.innerHTML = icons.close;
+          sDel.title = "删除子任务";
+          sDel.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.store.remove(sub.id);
+          });
+          sRight.append(sDel);
+
+          subLi.append(sChk, sText, sRight);
+          subUl.append(subLi);
+        }
+        drawer.append(subUl);
+      }
+
+      if (!t.done) {
+        const addForm = document.createElement("form");
+        addForm.className = "subtask-quick-add";
+        const sInput = document.createElement("input");
+        sInput.type = "text";
+        sInput.maxLength = 200;
+        sInput.placeholder = "+ 添加子任务，回车创建";
+        sInput.dataset.subInput = t.id;
+        sInput.className = "subtask-quick-input";
+        addForm.append(sInput);
+        addForm.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const val = sInput.value.trim();
+          if (!val) return;
+          this.store.addSubtask(t.id, val);
+          sInput.value = "";
+          window.requestAnimationFrame(() => {
+            const nextInp = this.listRoot.querySelector<HTMLInputElement>(`input[data-sub-input="${t.id}"]`);
+            nextInp?.focus();
+          });
+        });
+        drawer.append(addForm);
+      }
+
+      li.append(drawer);
+    }
+
     return li;
   }
 
-  private startInlineEdit(textEl: HTMLSpanElement, t: Todo): void {
+  private openPlanPopover(todoId: string, anchor: HTMLElement): void {
+    this.closeTimePopover();
+    if (this.planPopoverTodoId === todoId && this.isPlanPopoverOpen) {
+      this.closePlanPopover();
+      return;
+    }
+    this.planPopoverTodoId = todoId;
+    const t = this.store.find(todoId);
+    if (!t) return;
+
+    const today = todayDayKey();
+    const tomorrow = shiftDayKey(today, 1);
+    const curWeek = weekKeyOfDay(today);
+    const nextWeek = shiftWeekKey(curWeek, 1);
+    const curMonth = monthKeyOfDay(today);
+    const nextMonth = shiftMonthKey(curMonth, 1);
+
+    const options: Array<{ label: string; sub: string; scope: PlanScope; target: string | null }> = [
+      { label: "今天", sub: today.slice(5), scope: "day", target: today },
+      { label: "明天", sub: tomorrow.slice(5), scope: "day", target: tomorrow },
+      { label: "本周", sub: curWeek.slice(5), scope: "week", target: curWeek },
+      { label: "下周", sub: nextWeek.slice(5), scope: "week", target: nextWeek },
+      { label: "本月", sub: `${Number(curMonth.slice(5))}月`, scope: "month", target: curMonth },
+      { label: "下月", sub: `${Number(nextMonth.slice(5))}月`, scope: "month", target: nextMonth },
+      { label: "退回待办池", sub: "未排期", scope: "backlog", target: null },
+    ];
+
+    this.planPopover.replaceChildren(
+      ...options.map((opt) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tp-item";
+        const isCurrent = t.planScope === opt.scope && (opt.scope === "backlog" || t.planTarget === opt.target);
+        if (isCurrent) btn.classList.add("active");
+        btn.innerHTML = `<span>${opt.label}</span><span class="tp-sub">${opt.sub}</span>`;
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.store.setPlan(todoId, opt.scope, opt.target);
+          this.closePlanPopover();
+          toast(`已移至「${opt.label}」`, 1500);
+        });
+        return btn;
+      }),
+    );
+
+    this.planPopover.classList.remove("hidden");
+    const rect = anchor.getBoundingClientRect();
+    const popW = 184;
+    const popH = this.planPopover.offsetHeight || 256;
+    const left = Math.min(Math.max(10, rect.right - popW), window.innerWidth - popW - 10);
+    const top = rect.bottom + popH + 8 > window.innerHeight ? Math.max(10, rect.top - popH - 6) : rect.bottom + 6;
+    this.planPopover.style.left = `${left}px`;
+    this.planPopover.style.top = `${top}px`;
+  }
+
+  private makeFilterPill(label: string, active: boolean, onClick: () => void): HTMLButtonElement {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cat-pill";
+    btn.classList.toggle("active", active);
+    btn.textContent = label;
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  private openInlineNewCategory(anchorBtn: HTMLButtonElement): void {
     const input = document.createElement("input");
     input.type = "text";
-    input.className = "edit-input";
-    input.value = t.text;
-    input.maxLength = MAX_TEXT_LENGTH;
-    textEl.replaceWith(input);
+    input.className = "cat-inline-input";
+    input.placeholder = "分类名…";
+    input.maxLength = MAX_CATEGORY_LENGTH;
+    anchorBtn.replaceWith(input);
     input.focus();
-    input.select();
 
     let finished = false;
     const done = (save: boolean) => {
       if (finished) return;
       finished = true;
-      if (save) this.store.updateText(t.id, input.value);
+      const val = input.value.trim();
+      if (save && val) {
+        const id = this.store.addCategory(val);
+        if (id) this.selectedCategoryFilter = id;
+      }
       this.render();
     };
     input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") done(true);
-      if (e.key === "Escape") {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        done(true);
+      } else if (e.key === "Escape") {
         e.stopPropagation();
         done(false);
       }
@@ -459,44 +1730,42 @@ export class TodoView {
     input.addEventListener("blur", () => done(true));
   }
 
-  private startInlineNewCategory(triggerBtn: HTMLButtonElement): void {
+  private startRenameCategory(pill: HTMLElement, id: string, current: string): void {
     const input = document.createElement("input");
     input.type = "text";
     input.className = "cat-inline-input";
-    input.placeholder = "新分类，回车";
+    input.value = current;
     input.maxLength = MAX_CATEGORY_LENGTH;
-    triggerBtn.replaceWith(input);
+    pill.replaceWith(input);
     input.focus();
+    input.select();
 
     let finished = false;
-    const finish = (save: boolean) => {
+    const done = (save: boolean) => {
       if (finished) return;
       finished = true;
-      const name = input.value.trim().slice(0, MAX_CATEGORY_LENGTH);
-      if (save && name) {
-        const id = this.store.addCategory(name);
-        if (id) this.selectedCategoryFilter = id;
-      }
+      if (save && input.value.trim()) this.store.renameCategory(id, input.value);
       this.render();
     };
     input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") finish(true);
-      if (e.key === "Escape") {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        done(true);
+      } else if (e.key === "Escape") {
         e.stopPropagation();
-        finish(false);
+        done(false);
       }
     });
-    input.addEventListener("blur", () => finish(true));
+    input.addEventListener("blur", () => done(true));
   }
 
-  private startInlineManageCategory(pillBtn: HTMLButtonElement, catId: string, currentName: string): void {
+  private startInlineEdit(el: HTMLElement, id: string, current: string): void {
     const input = document.createElement("input");
     input.type = "text";
-    input.className = "cat-inline-input";
-    input.value = currentName;
-    input.placeholder = "清空回车删除";
-    input.maxLength = MAX_CATEGORY_LENGTH;
-    pillBtn.replaceWith(input);
+    input.className = "inline-edit";
+    input.value = current;
+    input.maxLength = MAX_TEXT_LENGTH;
+    el.replaceWith(input);
     input.focus();
     input.select();
 
@@ -504,41 +1773,16 @@ export class TodoView {
     const finish = (save: boolean) => {
       if (finished) return;
       finished = true;
-      if (save) {
-        const trimmed = input.value.trim().slice(0, MAX_CATEGORY_LENGTH);
-        if (!trimmed) {
-          const n = this.store.countInCategory(catId);
-          const msg = n > 0 ? `删除分类「${currentName}」？其中的 ${n} 条待办将移入收集箱。` : `删除分类「${currentName}」？`;
-          if (window.confirm(msg)) {
-            this.store.deleteCategory(catId);
-            if (this.selectedCategoryFilter === catId) this.selectedCategoryFilter = null;
-          }
-        } else if (trimmed !== currentName) {
-          this.store.renameCategory(catId, trimmed);
-        }
-      }
-      this.render();
+      if (save) this.store.updateText(id, input.value);
+      else this.render();
     };
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter") finish(true);
-      if (e.key === "Escape") {
+      else if (e.key === "Escape") {
         e.stopPropagation();
         finish(false);
       }
     });
     input.addEventListener("blur", () => finish(true));
   }
-}
-
-function iconButton(svg: string, title: string, onClick: () => void, extraClass = ""): HTMLButtonElement {
-  const b = document.createElement("button");
-  b.type = "button";
-  b.className = `icon-btn small ${extraClass}`.trim();
-  b.title = title;
-  b.innerHTML = svg;
-  b.addEventListener("click", (e) => {
-    e.stopPropagation();
-    onClick();
-  });
-  return b;
 }

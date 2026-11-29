@@ -21,8 +21,8 @@ pub fn apply(enable: bool) -> Result<(), String> {
 
     if enable {
         let exe = std::env::current_exe().map_err(|e| format!("获取程序路径失败：{e}"))?;
-        // 路径加引号，防止路径里有空格
-        let cmd = format!("\"{}\"", exe.display());
+        // 路径加引号，防止路径里有空格；开机自启时静默驻留托盘不弹窗
+        let cmd = format!("\"{}\" --silent", exe.display());
         run.set_value(VALUE_NAME, &cmd)
             .map_err(|e| format!("写入开机自启失败：{e}"))
     } else {

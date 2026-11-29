@@ -4,7 +4,7 @@
 //! - 每次同步生成真实 Git Commit，自带历史版本与回滚能力
 //! - 条目级 Last-Write-Wins + deletedAt 软删除墓碑合并，与 Phone ToDo SyncMerger 语义一致
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD;
@@ -12,10 +12,11 @@ use base64::Engine;
 use chrono::Local;
 use serde_json::{json, Value};
 
-use crate::models::{Category, Todo, TodoData, DATA_VERSION};
+use crate::models::{Category, Habit, Memo, Todo, TodoData, DATA_VERSION};
 
 const SYNC_FILE_PATH: &str = "sync-data.json";
 const TOMBSTONE_TTL_MS: i64 = 30 * 86_400_000;
+const HABIT_LOG_TTL_MS: i64 = 90 * 86_400_000;
 
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -208,7 +209,12 @@ fn put_remote_file(
 
 /// 比较两份 TodoData 的业务内容是否一致（忽略本地折叠状态）。
 pub fn is_semantically_equal(a: &TodoData, b: &TodoData) -> bool {
-    if a.todos != b.todos || a.categories.len() != b.categories.len() {
+    if a.todos != b.todos
+        || a.habits != b.habits
+        || a.memos != b.memos
+        || a.memo_last_tidied_at != b.memo_last_tidied_at
+        || a.categories.len() != b.categories.len()
+    {
         return false;
     }
     a.categories.iter().zip(b.categories.iter()).all(|(ca, cb)| {
@@ -341,12 +347,141 @@ pub fn merge_todo_data_at(local: &TodoData, remote: &TodoData, now_ms: i64) -> T
         .filter(|t| t.deleted_at.is_none_or(|d| d >= cutoff))
         .collect();
 
+    // 3. Habits (metadata LWW + per-date check-in LWW CRDT)
+    let log_cutoff = now_ms - HABIT_LOG_TTL_MS;
+    let mut habit_order: Vec<String> = Vec::new();
+    let mut habit_map: HashMap<String, Habit> = HashMap::new();
+    for h in &local.habits {
+        habit_order.push(h.id.clone());
+        habit_map.insert(h.id.clone(), h.clone());
+    }
+    for rh in &remote.habits {
+        if let Some(lh) = habit_map.get(&rh.id).cloned() {
+            let merged_h = merge_habit_pair(&lh, rh, log_cutoff);
+            habit_map.insert(rh.id.clone(), merged_h);
+        } else {
+            habit_order.push(rh.id.clone());
+            habit_map.insert(rh.id.clone(), rh.clone());
+        }
+    }
+    let habits = habit_order
+        .into_iter()
+        .filter_map(|id| habit_map.remove(&id))
+        .filter(|h| h.deleted_at.is_none_or(|d| d >= cutoff))
+        .collect();
+
+    // 4. Memos (item-level LWW + 30-day tombstone pruning)
+    let mut memo_order: Vec<String> = Vec::new();
+    let mut memo_map: HashMap<String, Memo> = HashMap::new();
+    for m in &local.memos {
+        memo_order.push(m.id.clone());
+        memo_map.insert(m.id.clone(), m.clone());
+    }
+    for rm in &remote.memos {
+        if let Some(lm) = memo_map.get(&rm.id) {
+            let l_ts = lm
+                .updated_at
+                .max(lm.deleted_at.unwrap_or(0))
+                .max(lm.archived_at.unwrap_or(0))
+                .max(lm.created_at);
+            let r_ts = rm
+                .updated_at
+                .max(rm.deleted_at.unwrap_or(0))
+                .max(rm.archived_at.unwrap_or(0))
+                .max(rm.created_at);
+            if r_ts > l_ts {
+                memo_map.insert(rm.id.clone(), rm.clone());
+            }
+        } else {
+            memo_order.push(rm.id.clone());
+            memo_map.insert(rm.id.clone(), rm.clone());
+        }
+    }
+    let memos = memo_order
+        .into_iter()
+        .filter_map(|id| memo_map.remove(&id))
+        .filter(|m| m.deleted_at.is_none_or(|d| d >= cutoff))
+        .collect();
+
+    let memo_last_tidied_at = match (local.memo_last_tidied_at, remote.memo_last_tidied_at) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
     TodoData {
         version: DATA_VERSION,
         categories,
         inbox_collapsed: local.inbox_collapsed,
         todos,
+        habits,
+        memos,
+        memo_last_tidied_at,
     }
+}
+
+fn merge_habit_pair(local: &Habit, remote: &Habit, log_cutoff: i64) -> Habit {
+    let l_meta_ts = local.updated_at.max(local.deleted_at.unwrap_or(0)).max(local.created_at);
+    let r_meta_ts = remote.updated_at.max(remote.deleted_at.unwrap_or(0)).max(remote.created_at);
+    let mut base = if r_meta_ts > l_meta_ts {
+        remote.clone()
+    } else {
+        local.clone()
+    };
+
+    let l_done: HashSet<&str> = local.completed_dates.iter().map(String::as_str).collect();
+    let r_done: HashSet<&str> = remote.completed_dates.iter().map(String::as_str).collect();
+    let mut all_dates: BTreeSet<&str> = BTreeSet::new();
+    for d in &local.completed_dates {
+        all_dates.insert(d.as_str());
+    }
+    for d in &remote.completed_dates {
+        all_dates.insert(d.as_str());
+    }
+    for d in local.check_updated_at.keys() {
+        all_dates.insert(d.as_str());
+    }
+    for d in remote.check_updated_at.keys() {
+        all_dates.insert(d.as_str());
+    }
+
+    let mut merged_dates: Vec<String> = Vec::new();
+    let mut merged_log: BTreeMap<String, i64> = BTreeMap::new();
+    for d in all_dates {
+        let l_in = l_done.contains(d);
+        let r_in = r_done.contains(d);
+        let l_ts = local
+            .check_updated_at
+            .get(d)
+            .copied()
+            .unwrap_or(if l_in { local.updated_at.max(1) } else { 0 });
+        let r_ts = remote
+            .check_updated_at
+            .get(d)
+            .copied()
+            .unwrap_or(if r_in { remote.updated_at.max(1) } else { 0 });
+
+        let (chosen_done, chosen_ts) = if r_ts > l_ts {
+            (r_in, r_ts)
+        } else if l_ts > r_ts {
+            (l_in, l_ts)
+        } else {
+            (l_in || r_in, l_ts)
+        };
+
+        if chosen_done {
+            merged_dates.push(d.to_string());
+        }
+        if chosen_ts >= log_cutoff && chosen_ts > 0 {
+            merged_log.insert(d.to_string(), chosen_ts);
+        }
+    }
+
+    base.completed_dates = merged_dates;
+    base.check_updated_at = merged_log;
+    base.updated_at = local.updated_at.max(remote.updated_at);
+    base
 }
 
 #[cfg(test)]
@@ -392,7 +527,13 @@ mod tests {
                 deleted_at: None,
                 strong_alert: false,
                 pinned: false,
+                parent_id: None,
+                plan_scope: None,
+                plan_target: None,
             }],
+            habits: vec![],
+            memos: vec![],
+            memo_last_tidied_at: None,
         };
         let remote = TodoData {
             version: DATA_VERSION,
@@ -416,7 +557,13 @@ mod tests {
                 deleted_at: None,
                 strong_alert: true,
                 pinned: false,
+                parent_id: None,
+                plan_scope: None,
+                plan_target: None,
             }],
+            habits: vec![],
+            memos: vec![],
+            memo_last_tidied_at: None,
         };
         let merged = merge_todo_data_at(&local, &remote, 1_000);
         assert_eq!(merged.todos[0].text, "新标题");
@@ -438,5 +585,126 @@ mod tests {
         assert_eq!(parse_repo_is_private(r#"{"id":1,"private":true}"#), Some(true));
         assert_eq!(parse_repo_is_private(r#"{"id":1,"private":false}"#), Some(false));
         assert_eq!(parse_repo_is_private(r#"{"id":1}"#), None);
+    }
+
+    #[test]
+    fn merge_habits_uses_per_date_crdt_without_losing_offline_checkins() {
+        use crate::models::HabitFrequencyKind;
+        let mut l_log = BTreeMap::new();
+        l_log.insert("2026-11-23".into(), 1_000);
+        l_log.insert("2026-11-24".into(), 2_000);
+
+        let mut r_log = BTreeMap::new();
+        r_log.insert("2026-11-24".into(), 3_000); // remote unchecked 11-24 later
+        r_log.insert("2026-11-25".into(), 3_500); // remote checked 11-25
+
+        let local = TodoData {
+            version: DATA_VERSION,
+            categories: vec![],
+            inbox_collapsed: false,
+            todos: vec![],
+            habits: vec![Habit {
+                id: "hb1".into(),
+                name: "运动".into(),
+                frequency_kind: HabitFrequencyKind::WeeklyCount,
+                weekdays: vec![],
+                weekly_target: 3,
+                reminder_time: None,
+                color: "pine".into(),
+                completed_dates: vec!["2026-11-23".into(), "2026-11-24".into()],
+                check_updated_at: l_log,
+                archived: false,
+                created_at: 100,
+                updated_at: 2_000,
+                deleted_at: None,
+            }],
+            memos: vec![],
+            memo_last_tidied_at: None,
+        };
+
+        let remote = TodoData {
+            version: DATA_VERSION,
+            categories: vec![],
+            inbox_collapsed: false,
+            todos: vec![],
+            habits: vec![Habit {
+                id: "hb1".into(),
+                name: "力量训练".into(),
+                frequency_kind: HabitFrequencyKind::WeeklyCount,
+                weekdays: vec![],
+                weekly_target: 4,
+                reminder_time: None,
+                color: "amber".into(),
+                completed_dates: vec!["2026-11-25".into()],
+                check_updated_at: r_log,
+                archived: false,
+                created_at: 100,
+                updated_at: 3_500,
+                deleted_at: None,
+            }],
+            memos: vec![],
+            memo_last_tidied_at: None,
+        };
+
+        let merged = merge_todo_data_at(&local, &remote, 10_000);
+        assert_eq!(merged.habits.len(), 1);
+        let h = &merged.habits[0];
+        assert_eq!(h.name, "力量训练");
+        assert_eq!(h.weekly_target, 4);
+        // 11-23 preserved from local, 11-24 unchecked by newer remote, 11-25 added by remote
+        assert_eq!(h.completed_dates, vec!["2026-11-23", "2026-11-25"]);
+    }
+
+    #[test]
+    fn merge_memos_preserves_archive_lww_and_max_tidied_timestamp() {
+        let local = TodoData {
+            version: DATA_VERSION,
+            categories: vec![],
+            inbox_collapsed: false,
+            todos: vec![],
+            habits: vec![],
+            memos: vec![
+                Memo {
+                    id: "m1".into(),
+                    content: "闪念一".into(),
+                    archived: false,
+                    archived_at: None,
+                    created_at: 100,
+                    updated_at: 100,
+                    deleted_at: None,
+                },
+                Memo {
+                    id: "m2".into(),
+                    content: "仅本地碎碎念".into(),
+                    archived: false,
+                    archived_at: None,
+                    created_at: 200,
+                    updated_at: 200,
+                    deleted_at: None,
+                },
+            ],
+            memo_last_tidied_at: Some(500),
+        };
+        let remote = TodoData {
+            version: DATA_VERSION,
+            categories: vec![],
+            inbox_collapsed: false,
+            todos: vec![],
+            habits: vec![],
+            memos: vec![Memo {
+                id: "m1".into(),
+                content: "闪念一".into(),
+                archived: true,
+                archived_at: Some(900),
+                created_at: 100,
+                updated_at: 900,
+                deleted_at: None,
+            }],
+            memo_last_tidied_at: Some(900),
+        };
+        let merged = merge_todo_data_at(&local, &remote, 2_000);
+        assert_eq!(merged.memos.len(), 2);
+        assert!(merged.memos.iter().find(|m| m.id == "m1").unwrap().archived);
+        assert_eq!(merged.memo_last_tidied_at, Some(900));
     }
 }

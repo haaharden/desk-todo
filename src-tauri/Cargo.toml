@@ -1,11 +1,11 @@
 # DeskTodo 后端（Rust / Tauri 2）
-# 负责：窗口效果（透明、置顶、鼠标穿透）、托盘、全局快捷键、开机自启、数据文件读写。
+# 负责：居中呼出式命令面板、托盘、全局快捷键、开机静默自启、提醒通知、GitHub 同步与数据文件读写。
 # 待办的业务逻辑都在前端 src/ 里，这里只提供"平台能力"。
 
 [package]
 name = "desk-todo"
-version = "0.1.0"
-description = "常驻桌面的半透明待办清单"
+version = "0.2.0"
+description = "快捷键呼出式桌面待办面板"
 edition = "2021"
 
 [build-dependencies]
@@ -27,10 +27,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tauri-winrt-notification = "0.8"
 # 写注册表 Run 项实现开机自启
 winreg = "0.55"
-# Win32 API：读取鼠标位置和按键状态（"按住 Ctrl 悬停唤醒"）、设置通知身份（AppUserModelID）
+# Win32 API：读取鼠标位置（判断当前所在显示器）、设置通知身份（AppUserModelID）
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
-    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

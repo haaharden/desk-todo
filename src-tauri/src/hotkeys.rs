@@ -18,11 +18,11 @@ pub fn register_all(app: &AppHandle, settings: &Settings) -> Vec<String> {
 
     let mut errors = Vec::new();
 
-    // 切换编辑模式
+    // 呼出 / 收起命令面板
     if !settings.hotkey_toggle.is_empty() {
         let r = gs.on_shortcut(settings.hotkey_toggle.as_str(), |app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
-                actions::toggle_pinned(app);
+                actions::toggle_visible(app, false);
             }
         });
         if let Err(e) = r {

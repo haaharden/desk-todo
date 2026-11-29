@@ -151,6 +151,43 @@ pub fn spawn_scheduler(app: AppHandle) {
                     },
                 );
             }
+
+            // 碎碎念收纳提醒（满足条数阈值或超过最长间隔天数时，每天最多弹一次轻提醒）
+            let settings = state.settings();
+            if settings.memo_tidy_enabled {
+                let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
+                if settings.memo_last_reminded_day != today_str {
+                    let active_memos: Vec<_> = data
+                        .memos
+                        .iter()
+                        .filter(|m| m.deleted_at.is_none() && !m.archived)
+                        .collect();
+                    let count = active_memos.len() as u32;
+                    if count > 0 {
+                        let over_count = count >= settings.memo_tidy_threshold;
+                        let oldest = active_memos.iter().map(|m| m.created_at).min().unwrap_or(now);
+                        let baseline = data.memo_last_tidied_at.unwrap_or(oldest);
+                        let elapsed_days = ((now - baseline).max(0) / 86_400_000) as u32;
+                        let over_days =
+                            settings.memo_tidy_max_days > 0 && elapsed_days >= settings.memo_tidy_max_days;
+
+                        if over_count || over_days {
+                            let msg = if over_count {
+                                format!(
+                                    "未收纳碎碎念已达 {count} 条（上限 {} 条），抽空整理一下吧",
+                                    settings.memo_tidy_threshold
+                                )
+                            } else {
+                                format!("已有 {elapsed_days} 天未收纳碎碎念（当前 {count} 条），抽空理一理吧")
+                            };
+                            show_toast(&app, "碎碎念该收纳了".into(), msg, Some("打开 DeskTodo 切到「碎碎念」逐条归档".into()));
+                            let mut next = settings.clone();
+                            next.memo_last_reminded_day = today_str;
+                            let _ = state.replace_settings(next);
+                        }
+                    }
+                }
+            }
         }
     });
 }

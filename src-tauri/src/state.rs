@@ -10,11 +10,11 @@ use std::time::Duration;
 use tauri::menu::CheckMenuItem;
 use tauri::{AppHandle, Manager, Wry};
 
-use crate::models::{Settings, TodoData, WindowRect};
+use crate::models::{PanelSize, Settings, TodoData};
 use crate::storage::Storage;
 use crate::window_fx::WindowFx;
 
-/// 设置文件的自动保存间隔（拖动窗口时位置变化很频繁，攒一下再写盘）
+/// 设置文件的自动保存间隔（调整窗口尺寸时攒一下再写盘）
 const SETTINGS_FLUSH_INTERVAL: Duration = Duration::from_millis(1500);
 
 /// 整个应用共享的状态。
@@ -23,9 +23,9 @@ pub struct AppState {
     pub storage: Storage,
     /// 当前设置（内存中的最新版本）
     settings: Mutex<Settings>,
-    /// 设置是否有未写盘的修改（目前只有窗口位置/大小会走这条延迟保存）
+    /// 设置是否有未写盘的修改（目前只有面板尺寸会走这条延迟保存）
     settings_dirty: AtomicBool,
-    /// 窗口模式（穿透 / 编辑）控制
+    /// 命令面板窗口状态控制（居中、图钉、失焦自动隐藏）
     pub fx: WindowFx,
     /// 托盘菜单里"开机自启"那一项，设置变化时要同步它的勾选状态
     pub autostart_item: Mutex<Option<CheckMenuItem<Wry>>>,
@@ -40,12 +40,11 @@ pub struct AppState {
 impl AppState {
     /// 创建共享状态。
     pub fn new(storage: Storage, settings: Settings) -> Self {
-        let fx = WindowFx::new(settings.wake_key);
         Self {
             storage,
             settings: Mutex::new(settings),
             settings_dirty: AtomicBool::new(false),
-            fx,
+            fx: WindowFx::new(),
             autostart_item: Mutex::new(None),
             warnings: Mutex::new(Vec::new()),
             todos: Mutex::new(TodoData::default()),
@@ -85,11 +84,11 @@ impl AppState {
         self.storage.save_settings(&new)
     }
 
-    /// 记录窗口位置/大小。只改内存并标记为"待保存"，由后台线程定期写盘。
-    pub fn set_window_rect(&self, rect: WindowRect) {
+    /// 记录面板尺寸。只改内存并标记为"待保存"，由后台线程定期写盘。
+    pub fn set_panel_size(&self, size: PanelSize) {
         let mut s = lock(&self.settings);
-        if s.window != Some(rect) {
-            s.window = Some(rect);
+        if s.panel_size != Some(size) {
+            s.panel_size = Some(size);
             self.settings_dirty.store(true, Ordering::SeqCst);
         }
     }

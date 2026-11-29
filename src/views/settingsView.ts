@@ -1,69 +1,68 @@
-// 设置面板视图：外观、唤醒方式、快捷键、提醒时区、开机自启、数据文件夹。
-//
-// 修改即生效：滑块拖动时实时预览，停下 300ms 后保存；其他控件改完立即保存。
+// 设置面板视图：外观、呼出快捷键、提醒时区、GitHub 同步、应用热更新、开机静默自启、数据文件夹。
 
 import { api } from "../api";
 import { comboFromEvent, formatHotkey } from "../hotkey";
 import { icons } from "../icons";
 import { timeZoneOptions } from "../reminder";
-import type { AppInfo, Settings, Theme, WakeKey } from "../types";
+import type { AppInfo, ReleaseUpdateInfo, Settings, Theme } from "../types";
 import { $ } from "../ui";
 
-/** 设置面板需要的外部回调 */
-export interface SettingsViewOptions {
-  /** 取当前完整设置（面板只改自己负责的字段，其余字段原样保留） */
-  getSettings: () => Settings;
-  /** 实时预览外观（拖动滑块时，不保存） */
-  onPreview: (s: Settings) => void;
-  /** 保存设置 */
-  onChange: (s: Settings) => void;
-  /** 面板打开 / 关闭 */
-  onOpenChange: (open: boolean) => void;
-  /** 点击连接并同步 GitHub 私有仓库 */
-  onGithubConnect: (repo: string, token: string) => Promise<void>;
-  /** 点击立即同步 */
-  onGithubSync: () => Promise<void>;
-  /** 点击断开 GitHub 同步 */
-  onGithubDisconnect: () => Promise<void>;
+export interface UpdateUiState {
+  checking: boolean;
+  installing: boolean;
+  progress: number;
+  release: ReleaseUpdateInfo | null;
+  error: string | null;
 }
 
-/** 快捷键字段名 */
+export interface SettingsViewOptions {
+  getSettings: () => Settings;
+  onPreview: (s: Settings) => void;
+  onChange: (s: Settings) => void;
+  onOpenChange: (open: boolean) => void;
+  onGithubConnect: (repo: string, token: string) => Promise<void>;
+  onGithubSync: () => Promise<void>;
+  onGithubDisconnect: () => Promise<void>;
+  onCheckUpdate: (repo?: string) => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
+}
+
 type HotkeyField = "hotkeyToggle" | "hotkeyQuickAdd";
 
-/** 设置面板 */
 export class SettingsView {
-  /** 面板根元素 */
   private readonly root = $("settings");
-  /** 平时背景不透明度 */
-  private readonly passiveOpacity = $<HTMLInputElement>("s-passive-opacity");
-  /** 平时文字不透明度 */
-  private readonly passiveTextOpacity = $<HTMLInputElement>("s-passive-text-opacity");
-  /** 编辑时背景不透明度 */
-  private readonly activeOpacity = $<HTMLInputElement>("s-active-opacity");
-  /** 编辑时文字不透明度 */
-  private readonly activeTextOpacity = $<HTMLInputElement>("s-active-text-opacity");
-  /** 字体大小 */
+  private readonly memoEnabled = $<HTMLInputElement>("s-memo-enabled");
+  private readonly memoRulesBox = $("s-memo-rules");
+  private readonly memoThreshold = $<HTMLInputElement>("s-memo-threshold");
+  private readonly memoDaysBtns: HTMLButtonElement[] = [];
   private readonly fontSize = $<HTMLInputElement>("s-font-size");
-  /** 主题 */
-  private readonly theme = $<HTMLSelectElement>("s-theme");
-  /** 唤醒键 */
-  private readonly wakeKey = $<HTMLSelectElement>("s-wake-key");
-  /** 开机自启 */
+  private readonly themeBtns: HTMLButtonElement[] = [];
   private readonly autostart = $<HTMLInputElement>("s-autostart");
-  /** 提醒默认时区 */
   private readonly tz = $<HTMLSelectElement>("s-tz");
-  /** GitHub 私有仓库 */
   private readonly ghRepo = $<HTMLInputElement>("s-gh-repo");
-  /** GitHub Token */
   private readonly ghToken = $<HTMLInputElement>("s-gh-token");
-  /** 滑块停止后延迟保存的定时器 */
+  private readonly updRepo = $<HTMLInputElement>("s-upd-repo");
+  private readonly updStatus = $("s-upd-status");
+  private readonly updDetail = $("s-upd-detail");
+  private readonly updCheckBtn = $<HTMLButtonElement>("s-upd-check");
+  private readonly updBox = $("s-upd-box");
+  private readonly updNotes = $("s-upd-notes");
+  private readonly updProgWrap = $("s-upd-prog-wrap");
+  private readonly updProgBar = $("s-upd-prog-bar");
+  private readonly updProgText = $("s-upd-prog-text");
+  private readonly updInstallBtn = $<HTMLButtonElement>("s-upd-install");
+  private readonly updOpenBtn = $<HTMLButtonElement>("s-upd-open");
+
+  private currentTheme: Theme = "dark";
+  private currentMemoMaxDays = 7;
+  private currentReleaseUrl = "";
   private saveTimer: number | undefined;
 
   constructor(
-    info: AppInfo,
+    private readonly info: AppInfo,
     private readonly opts: SettingsViewOptions,
   ) {
-    $("settings-close").innerHTML = icons.close;
+    $("settings-close").innerHTML = icons.arrowLeft;
     $("settings-close").addEventListener("click", () => this.close());
     $("s-data-dir").textContent = info.dataDir;
     $("s-data-dir").title = info.dataDir;
@@ -77,62 +76,112 @@ export class SettingsView {
     );
     $("s-gh-sync").addEventListener("click", () => void this.opts.onGithubSync());
     $("s-gh-disconnect").addEventListener("click", () => void this.opts.onGithubDisconnect());
+
+    // 应用热更新
+    this.updCheckBtn.addEventListener("click", () => {
+      const repo = this.updRepo.value.trim();
+      if (repo && repo !== (this.opts.getSettings().githubUpdateRepo ?? "")) {
+        this.opts.onChange({ ...this.read(), githubUpdateRepo: repo });
+      }
+      void this.opts.onCheckUpdate(repo || undefined);
+    });
+    this.updRepo.addEventListener("change", () => {
+      this.opts.onChange(this.read());
+    });
+    this.updInstallBtn.addEventListener("click", () => void this.opts.onInstallUpdate());
+    this.updOpenBtn.addEventListener("click", () => {
+      if (this.currentReleaseUrl) void api.openExternalUrl(this.currentReleaseUrl);
+    });
+
     this.tz.replaceChildren(...timeZoneOptions().map((z) => new Option(z.label, z.id)));
 
-    // 滑块：实时预览 + 延迟保存
-    for (const range of [this.passiveOpacity, this.passiveTextOpacity, this.activeOpacity, this.activeTextOpacity, this.fontSize]) {
-      range.addEventListener("input", () => {
-        const s = this.read();
-        this.updateLabels(s);
-        this.opts.onPreview(s);
-        window.clearTimeout(this.saveTimer);
-        this.saveTimer = window.setTimeout(() => this.opts.onChange(this.read()), 300);
+    // 主题分段开关
+    $("s-theme-seg")
+      .querySelectorAll<HTMLButtonElement>("button[data-theme]")
+      .forEach((btn) => {
+        this.themeBtns.push(btn);
+        btn.addEventListener("click", () => {
+          this.currentTheme = (btn.dataset.theme as Theme) || "dark";
+          this.syncThemeButtons();
+          this.opts.onChange(this.read());
+        });
       });
-    }
 
-    // 下拉框和勾选框：立即保存
-    for (const el of [this.theme, this.wakeKey, this.tz, this.autostart]) {
+    // 碎碎念与收纳设置
+    this.memoEnabled.addEventListener("change", () => {
+      this.memoRulesBox.classList.toggle("is-disabled", !this.memoEnabled.checked);
+      this.opts.onChange(this.read());
+    });
+    this.memoThreshold.addEventListener("input", () => {
+      $("v-memo-threshold").textContent = `${this.memoThreshold.value} 条`;
+      window.clearTimeout(this.saveTimer);
+      this.saveTimer = window.setTimeout(() => this.opts.onChange(this.read()), 250);
+    });
+    $("s-memo-days-seg")
+      .querySelectorAll<HTMLButtonElement>("button[data-mdays]")
+      .forEach((btn) => {
+        this.memoDaysBtns.push(btn);
+        btn.addEventListener("click", () => {
+          this.currentMemoMaxDays = Number(btn.dataset.mdays ?? 7);
+          this.syncMemoDaysButtons();
+          this.opts.onChange(this.read());
+        });
+      });
+
+    // 字体大小滑块：实时预览 + 延迟保存
+    this.fontSize.addEventListener("input", () => {
+      const s = this.read();
+      this.updateLabels(s);
+      this.opts.onPreview(s);
+      window.clearTimeout(this.saveTimer);
+      this.saveTimer = window.setTimeout(() => this.opts.onChange(this.read()), 300);
+    });
+
+    for (const el of [this.tz, this.autostart]) {
       el.addEventListener("change", () => this.opts.onChange(this.read()));
     }
 
     this.bindHotkey("s-hotkey-toggle", "hotkeyToggle");
     this.bindHotkey("s-hotkey-quick", "hotkeyQuickAdd");
 
-    // Esc 关闭面板
     this.root.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") this.close();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        this.close();
+      }
     });
   }
 
-  /** 面板是否打开 */
   get isOpen(): boolean {
     return !this.root.classList.contains("hidden");
   }
 
-  /** 打开面板 */
   open(): void {
     this.fill(this.opts.getSettings());
     this.root.classList.remove("hidden");
     this.opts.onOpenChange(true);
   }
 
-  /** 关闭面板 */
   close(): void {
     if (!this.isOpen) return;
     this.root.classList.add("hidden");
     this.opts.onOpenChange(false);
   }
 
-  /** 用设置值填充所有控件 */
   fill(s: Settings): void {
-    this.passiveOpacity.value = String(Math.round(s.passiveOpacity * 100));
-    this.passiveTextOpacity.value = String(Math.round(s.passiveTextOpacity * 100));
-    this.activeOpacity.value = String(Math.round(s.activeOpacity * 100));
-    this.activeTextOpacity.value = String(Math.round(s.activeTextOpacity * 100));
+    const mEnabled = s.memoTidyEnabled ?? true;
+    const mThreshold = s.memoTidyThreshold ?? 20;
+    const mMaxDays = s.memoTidyMaxDays ?? 7;
+    this.memoEnabled.checked = mEnabled;
+    this.memoRulesBox.classList.toggle("is-disabled", !mEnabled);
+    this.memoThreshold.value = String(mThreshold);
+    $("v-memo-threshold").textContent = `${mThreshold} 条`;
+    this.currentMemoMaxDays = mMaxDays;
+    this.syncMemoDaysButtons();
+
     this.fontSize.value = String(s.fontSize);
-    this.theme.value = s.theme;
-    this.wakeKey.value = s.wakeKey;
-    // 时区不在列表里时（手改过配置文件），临时加进去
+    this.currentTheme = s.theme;
+    this.syncThemeButtons();
     if (![...this.tz.options].some((o) => o.value === s.reminderTimeZone)) {
       this.tz.append(new Option(s.reminderTimeZone, s.reminderTimeZone));
     }
@@ -143,9 +192,12 @@ export class SettingsView {
     this.ghToken.placeholder = s.githubSyncEnabled && s.githubSyncToken
       ? "已保存（留空沿用当前 Token）"
       : "github_pat_... 或 ghp_...";
-    $("s-gh-status").textContent = s.githubSyncEnabled
-      ? `已连接：${s.githubSyncRepo || "GitHub"}`
-      : "未连接";
+    this.updRepo.value = s.githubUpdateRepo ?? "haaharden/desk-todo";
+
+    const statusEl = $("s-gh-status");
+    statusEl.textContent = s.githubSyncEnabled ? (s.githubSyncRepo || "已连接") : "未连接";
+    statusEl.classList.toggle("is-connected", !!s.githubSyncEnabled);
+
     $<HTMLButtonElement>("s-gh-sync").disabled = !s.githubSyncEnabled;
     $<HTMLButtonElement>("s-gh-disconnect").disabled = !s.githubSyncEnabled;
     $<HTMLInputElement>("s-hotkey-toggle").value = formatHotkey(s.hotkeyToggle);
@@ -153,35 +205,93 @@ export class SettingsView {
     this.updateLabels(s);
   }
 
-  /** 从控件读出设置（未在面板上的字段沿用当前设置） */
+  /** 刷新热更新卡片状态（与首页更新按钮共用状态源） */
+  setUpdateState(st: UpdateUiState): void {
+    this.updCheckBtn.disabled = st.checking || st.installing;
+    this.updCheckBtn.textContent = st.checking ? "检查中…" : "检查更新";
+
+    const rel = st.release;
+    this.currentReleaseUrl = rel?.htmlUrl ?? "";
+
+    if (st.installing) {
+      this.updStatus.textContent = rel ? `正在更新 ${rel.tagName}` : "正在更新";
+      this.updStatus.classList.add("is-connected");
+      this.updDetail.textContent = `本地版本 v${this.info.version}，下载完成后自动替换并重启`;
+    } else if (rel?.isNewer) {
+      this.updStatus.textContent = `发现新版 ${rel.tagName}`;
+      this.updStatus.classList.add("is-connected");
+      this.updDetail.textContent = rel.exeDownloadUrl
+        ? `当前 v${this.info.version}，可一键热替换升级`
+        : `当前 v${this.info.version}，安装包仍在上传中`;
+    } else if (st.error) {
+      this.updStatus.textContent = `v${this.info.version}`;
+      this.updStatus.classList.remove("is-connected");
+      this.updDetail.textContent = st.error;
+    } else if (rel) {
+      this.updStatus.textContent = `已是最新 v${this.info.version}`;
+      this.updStatus.classList.remove("is-connected");
+      this.updDetail.textContent = `远端最新版本 ${rel.tagName}`;
+    } else {
+      this.updStatus.textContent = `v${this.info.version}`;
+      this.updStatus.classList.remove("is-connected");
+      this.updDetail.textContent = "启动自动检测，也可随时手动检查";
+    }
+
+    const showBox = !!rel && rel.isNewer;
+    this.updBox.classList.toggle("hidden", !showBox);
+    if (!showBox || !rel) return;
+
+    const notes = rel.releaseNotes.trim();
+    this.updNotes.classList.toggle("hidden", !notes);
+    this.updNotes.textContent = notes.slice(0, 260);
+
+    this.updProgWrap.classList.toggle("hidden", !st.installing);
+    if (st.installing) {
+      this.updProgBar.style.width = `${st.progress}%`;
+      this.updProgText.textContent = st.progress >= 100 ? "校验完成，正在重启替换…" : `正在下载安装包 ${st.progress}%`;
+    }
+
+    const sizeMb = rel.exeSizeBytes > 0 ? ` (${(rel.exeSizeBytes / (1024 * 1024)).toFixed(1)} MB)` : "";
+    this.updInstallBtn.disabled = st.installing || st.checking;
+    this.updInstallBtn.textContent = st.installing
+      ? `下载中 ${st.progress}%`
+      : rel.exeDownloadUrl
+        ? `立即更新到 ${rel.tagName}${sizeMb}`
+        : "刷新安装包";
+
+    this.updOpenBtn.classList.toggle("hidden", !rel.htmlUrl);
+  }
+
+  private syncThemeButtons(): void {
+    for (const btn of this.themeBtns) {
+      btn.classList.toggle("active", btn.dataset.theme === this.currentTheme);
+    }
+  }
+
+  private syncMemoDaysButtons(): void {
+    for (const btn of this.memoDaysBtns) {
+      btn.classList.toggle("active", Number(btn.dataset.mdays ?? -1) === this.currentMemoMaxDays);
+    }
+  }
+
   private read(): Settings {
     return {
       ...this.opts.getSettings(),
-      passiveOpacity: Number(this.passiveOpacity.value) / 100,
-      passiveTextOpacity: Number(this.passiveTextOpacity.value) / 100,
-      activeOpacity: Number(this.activeOpacity.value) / 100,
-      activeTextOpacity: Number(this.activeTextOpacity.value) / 100,
       fontSize: Number(this.fontSize.value),
-      theme: this.theme.value as Theme,
-      wakeKey: this.wakeKey.value as WakeKey,
+      theme: this.currentTheme,
       reminderTimeZone: this.tz.value,
       autostart: this.autostart.checked,
+      githubUpdateRepo: this.updRepo.value.trim(),
+      memoTidyEnabled: this.memoEnabled.checked,
+      memoTidyThreshold: Number(this.memoThreshold.value),
+      memoTidyMaxDays: this.currentMemoMaxDays,
     };
   }
 
-  /** 更新滑块旁边的数值 */
   private updateLabels(s: Settings): void {
-    $("v-passive-opacity").textContent = `${Math.round(s.passiveOpacity * 100)}%`;
-    $("v-passive-text-opacity").textContent = `${Math.round(s.passiveTextOpacity * 100)}%`;
-    $("v-active-opacity").textContent = `${Math.round(s.activeOpacity * 100)}%`;
-    $("v-active-text-opacity").textContent = `${Math.round(s.activeTextOpacity * 100)}%`;
     $("v-font-size").textContent = `${s.fontSize}px`;
   }
 
-  /**
-   * 快捷键录入框：点击后进入录入状态，按下组合键即保存；Esc 取消。
-   * 旁边的清除按钮把快捷键设为空（不启用）。
-   */
   private bindHotkey(inputId: string, field: HotkeyField): void {
     const input = $<HTMLInputElement>(inputId);
     const clear = $<HTMLButtonElement>(`${inputId}-clear`);

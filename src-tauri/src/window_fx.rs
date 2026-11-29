@@ -1,87 +1,62 @@
-//! 窗口效果：穿透模式 / 编辑模式的切换，以及"按住 Ctrl 悬停唤醒"。
+//! 呼出式命令面板窗口控制：居中定位、图钉固定、失焦自动收起与防误触抖动处理。
 //!
-//! ## 两种模式
-//! - **穿透模式**（平时）：窗口忽略鼠标，点击直接落到下面的软件上；界面只显示待办文字。
-//! - **编辑模式**：窗口能正常点击、输入；界面显示输入框和按钮。
-//!
-//! ## 什么时候进入编辑模式
-//! 下面三个条件任意一个成立，就是编辑模式：
-//! 1. `pinned`：用快捷键 / 托盘 / 图钉按钮"锁定"了编辑模式
-//! 2. `hover`：鼠标在窗口上方时按下了唤醒键（默认 Ctrl）；鼠标移出窗口 400ms 后自动失效
-//! 3. `hold`：前端正在输入文字或打开了设置面板（由前端通知），防止鼠标一移开就丢失输入
-//!
-//! 窗口处于穿透模式时收不到任何鼠标事件，所以"悬停唤醒"只能靠后台线程
-//! 定时读取全局鼠标位置和按键状态来实现。
+//! - 呼出时定位在当前鼠标所在显示器的居中偏上位置（类 Spotlight / Raycast 体验）
+//! - 默认点击窗口外部自动隐藏到托盘；点亮图钉（`pinned`）或打开子面板/确认弹窗（`blur_lock`）时保持不收起
+//! - 呼出后 250ms 内忽略瞬态失焦，避免刚显示就闪烁关闭
+//! - 失焦收起后 350ms 内记录时间戳，避免点击托盘图标收起时先失焦隐藏又被托盘单击立刻重新打开
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri::{AppHandle, Emitter, PhysicalPosition, PhysicalSize, WebviewWindow};
 use windows_sys::Win32::Foundation::POINT;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
-};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-use crate::models::{WakeKey, WindowRect};
-use crate::state::{lock, AppState};
+use crate::models::PanelSize;
+use crate::state::lock;
 
 /// 主窗口的 label（和 tauri.conf.json 里一致）
 pub const MAIN_LABEL: &str = "main";
-/// 推送给前端的事件名：模式变化
+/// 推送给前端的事件名：窗口状态变化（目前仅包含 pinned）
 pub const EVENT_MODE_CHANGED: &str = "mode-changed";
-/// 悬停检测的轮询间隔
-const POLL_INTERVAL: Duration = Duration::from_millis(40);
-/// 鼠标离开窗口多久后退出悬停编辑（留一点余量，避免拖边缘调大小时误退出）
-const LEAVE_GRACE: Duration = Duration::from_millis(400);
+/// 刚呼出后的失焦忽略宽限期
+const SHOW_BLUR_GRACE: Duration = Duration::from_millis(250);
+/// 失焦收起后托盘左键单击的防反弹时间窗
+const TRAY_REOPEN_DEBOUNCE: Duration = Duration::from_millis(350);
 
-/// 发给前端的模式信息。
+/// 发给前端的窗口状态。
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModeInfo {
-    /// 当前是否为编辑模式（可点击）
-    pub interactive: bool,
-    /// 是否锁定在编辑模式
+    /// 是否已固定（固定后点击窗口外部不自动收起）
     pub pinned: bool,
 }
 
-/// 模式相关的内部状态。
-struct ModeState {
-    /// 锁定编辑模式
+struct PanelState {
+    /// 图钉固定：为 true 时失焦不自动隐藏
     pinned: bool,
-    /// 悬停唤醒中
-    hover: bool,
-    /// 前端要求保持（正在输入 / 设置面板打开）
-    hold: bool,
-    /// 当前实际生效的模式：true = 编辑模式
-    interactive: bool,
-    /// 窗口当前是否可见（隐藏时不做悬停检测）
-    visible: bool,
-    /// 悬停唤醒键
-    wake_key: WakeKey,
-    /// 窗口位置和大小缓存（物理像素），悬停检测用，避免每次都去查询窗口
-    rect: Option<WindowRect>,
+    /// 前端子面板（编辑器/设置）或确认弹窗打开中：期间失焦不自动隐藏
+    blur_lock: bool,
+    /// 最近一次呼出窗口的时间
+    last_shown_at: Option<Instant>,
+    /// 最近一次因失焦自动隐藏的时间
+    last_hidden_by_blur_at: Option<Instant>,
 }
 
-/// 窗口模式控制器，放在 [`AppState`] 里共享。
+/// 命令面板窗口状态控制器，放在 [`crate::state::AppState`] 里共享。
 pub struct WindowFx {
-    /// 内部状态
-    st: Mutex<ModeState>,
+    st: Mutex<PanelState>,
 }
 
 impl WindowFx {
-    /// 创建控制器。初始为穿透模式。
-    pub fn new(wake_key: WakeKey) -> Self {
+    pub fn new() -> Self {
         Self {
-            st: Mutex::new(ModeState {
+            st: Mutex::new(PanelState {
                 pinned: false,
-                hover: false,
-                hold: false,
-                interactive: false,
-                visible: false,
-                wake_key,
-                rect: None,
+                blur_lock: false,
+                last_shown_at: None,
+                last_hidden_by_blur_at: None,
             }),
         }
     }
@@ -89,198 +64,105 @@ impl WindowFx {
     /// 当前模式信息。
     pub fn info(&self) -> ModeInfo {
         let st = lock(&self.st);
-        ModeInfo {
-            interactive: st.interactive,
-            pinned: st.pinned,
-        }
+        ModeInfo { pinned: st.pinned }
     }
 
-    /// 当前是否锁定在编辑模式。
-    pub fn is_pinned(&self) -> bool {
-        lock(&self.st).pinned
-    }
-
-    /// 设置"锁定编辑模式"。
+    /// 设置"图钉固定"（点击外部不自动收起）。
     pub fn set_pinned(&self, app: &AppHandle, pinned: bool) {
         let mut st = lock(&self.st);
         st.pinned = pinned;
-        // pinned 本身也要显示在界面上（图钉按钮），所以即使模式没变也通知前端
-        apply(app, &mut st, true);
+        let _ = app.emit(EVENT_MODE_CHANGED, ModeInfo { pinned: st.pinned });
     }
 
-    /// 设置"前端要求保持编辑模式"。
-    pub fn set_hold(&self, app: &AppHandle, hold: bool) {
+    /// 设置"失焦锁定"（打开设置、编辑面板或确认框期间防止切窗丢失进度）。
+    pub fn set_blur_lock(&self, locked: bool) {
+        lock(&self.st).blur_lock = locked;
+    }
+
+    /// 标记窗口刚刚被呼出。
+    pub fn mark_shown(&self) {
         let mut st = lock(&self.st);
-        st.hold = hold;
-        apply(app, &mut st, false);
+        st.last_shown_at = Some(Instant::now());
+        st.last_hidden_by_blur_at = None;
     }
 
-    /// 设置悬停唤醒状态（只由悬停检测线程调用）。
-    fn set_hover(&self, app: &AppHandle, hover: bool) {
+    /// 尝试消费一次"失焦自动隐藏"：如果允许隐藏则返回 true 并记录隐藏时间。
+    pub fn try_consume_blur_hide(&self) -> bool {
         let mut st = lock(&self.st);
-        st.hover = hover;
-        apply(app, &mut st, false);
-    }
-
-    /// 修改悬停唤醒键。
-    pub fn set_wake_key(&self, key: WakeKey) {
-        lock(&self.st).wake_key = key;
-    }
-
-    /// 记录窗口是否可见。隐藏时顺便清掉悬停状态。
-    pub fn set_visible(&self, app: &AppHandle, visible: bool) {
-        let mut st = lock(&self.st);
-        st.visible = visible;
-        if !visible {
-            st.hover = false;
-            apply(app, &mut st, false);
+        if st.pinned || st.blur_lock {
+            return false;
         }
-    }
-
-    /// 更新窗口位置缓存。
-    pub fn set_position(&self, x: i32, y: i32) {
-        let mut st = lock(&self.st);
-        if let Some(r) = st.rect.as_mut() {
-            r.x = x;
-            r.y = y;
+        if let Some(shown_at) = st.last_shown_at {
+            if shown_at.elapsed() < SHOW_BLUR_GRACE {
+                return false;
+            }
         }
+        st.last_hidden_by_blur_at = Some(Instant::now());
+        true
     }
 
-    /// 更新窗口大小缓存。
-    pub fn set_size(&self, width: u32, height: u32) {
+    /// 是否刚刚因失焦收起（用于避免点击托盘图标时刚失焦隐藏又被托盘点击立刻弹回）。
+    pub fn was_hidden_by_blur_recently(&self) -> bool {
         let mut st = lock(&self.st);
-        if let Some(r) = st.rect.as_mut() {
-            r.width = width;
-            r.height = height;
+        if let Some(hidden_at) = st.last_hidden_by_blur_at {
+            if hidden_at.elapsed() < TRAY_REOPEN_DEBOUNCE {
+                st.last_hidden_by_blur_at = None;
+                return true;
+            }
         }
-    }
-
-    /// 整体设置窗口矩形缓存（启动时用）。
-    fn set_rect(&self, rect: WindowRect) {
-        lock(&self.st).rect = Some(rect);
+        false
     }
 }
 
-/// 根据 pinned / hover / hold 算出目标模式，有变化就切换窗口的鼠标穿透并通知前端。
-///
-/// 调用时持有状态锁：窗口的 set 类方法只是往主线程投递消息、不会等待，
-/// 所以这里不会和主线程互相等待而卡死；持锁也保证了多个线程同时切换时状态一致。
-fn apply(app: &AppHandle, st: &mut ModeState, force_emit: bool) {
-    let target = st.pinned || st.hover || st.hold;
-    let changed = target != st.interactive;
-    if changed {
-        st.interactive = target;
-        if let Some(w) = app.get_webview_window(MAIN_LABEL) {
-            // 编辑模式 = 不忽略鼠标；穿透模式 = 忽略鼠标
-            let _ = w.set_ignore_cursor_events(!target);
-        }
-    }
-    if changed || force_emit {
-        let info = ModeInfo {
-            interactive: st.interactive,
-            pinned: st.pinned,
-        };
-        let _ = app.emit(EVENT_MODE_CHANGED, info);
-    }
-}
+/// 将命令面板应用记忆尺寸，并定位到当前鼠标所在显示器的居中偏上位置。
+pub fn position_centered(window: &WebviewWindow, saved_size: Option<PanelSize>) {
+    let monitor = active_monitor(window);
 
-/// 启动时恢复窗口位置和大小。
-///
-/// 保存的位置不在任何显示器上（比如拔掉了副屏）时，改为放到主屏右上角。
-pub fn restore_window(window: &WebviewWindow, saved: Option<WindowRect>) {
-    if let Some(r) = saved {
-        if r.width >= 100 && r.height >= 80 && is_on_some_monitor(window, &r) {
-            let _ = window.set_size(PhysicalSize::new(r.width, r.height));
-            let _ = window.set_position(PhysicalPosition::new(r.x, r.y));
-            return;
+    // 1. 恢复用户上次调整过的尺寸（限制在合理范围内，避免超出当前屏幕）
+    if let Some(s) = saved_size {
+        if s.width >= 360 && s.height >= 320 {
+            let (w, h) = if let Some(ref m) = monitor {
+                let max_w = (m.size().width as f64 * 0.9) as u32;
+                let max_h = (m.size().height as f64 * 0.88) as u32;
+                (s.width.min(max_w.max(360)), s.height.min(max_h.max(320)))
+            } else {
+                (s.width, s.height)
+            };
+            let _ = window.set_size(PhysicalSize::new(w, h));
         }
     }
 
-    // 默认位置：主屏右上角，留一点边距
-    if let Ok(Some(m)) = window.primary_monitor() {
-        let scale = m.scale_factor();
-        let size = window
+    // 2. 在当前显示器居中偏上放置（约距顶部 34% 剩余高度，符合命令面板视线习惯）
+    if let Some(m) = monitor {
+        let m_pos = m.position();
+        let m_size = m.size();
+        let win_size = window
             .outer_size()
-            .unwrap_or_else(|_| PhysicalSize::new(300, 420));
-        let margin = (24.0 * scale) as i32;
-        let x = m.position().x + m.size().width as i32 - size.width as i32 - margin;
-        let y = m.position().y + (80.0 * scale) as i32;
+            .unwrap_or_else(|_| PhysicalSize::new(480, 580));
+
+        let free_w = (m_size.width as i32 - win_size.width as i32).max(0);
+        let free_h = (m_size.height as i32 - win_size.height as i32).max(0);
+        let x = m_pos.x + free_w / 2;
+        let y = m_pos.y + (free_h as f64 * 0.34) as i32;
+
         let _ = window.set_position(PhysicalPosition::new(x, y));
     }
 }
 
-/// 判断窗口标题栏附近的一个点是否落在某个显示器内。
-fn is_on_some_monitor(window: &WebviewWindow, r: &WindowRect) -> bool {
-    let (cx, cy) = (r.x + 40, r.y + 20);
-    window
-        .available_monitors()
-        .unwrap_or_default()
-        .iter()
-        .any(|m| {
-            let p = m.position();
-            let s = m.size();
-            cx >= p.x && cx < p.x + s.width as i32 && cy >= p.y && cy < p.y + s.height as i32
-        })
-}
-
-/// 窗口显示出来之后调用：进入穿透模式，并记录初始位置。
-pub fn init_after_show(app: &AppHandle, window: &WebviewWindow) {
-    let state = app.state::<AppState>();
-    let _ = window.set_ignore_cursor_events(true);
-    if let (Ok(p), Ok(s)) = (window.outer_position(), window.outer_size()) {
-        state.fx.set_rect(WindowRect {
-            x: p.x,
-            y: p.y,
-            width: s.width,
-            height: s.height,
-        });
-    }
-    state.fx.set_visible(app, true);
-}
-
-/// 启动悬停检测线程：鼠标在窗口上方并按住唤醒键时进入编辑模式，移出后退出。
-pub fn spawn_hover_watcher(app: AppHandle) {
-    std::thread::spawn(move || {
-        // 鼠标从什么时候开始离开窗口（用于 LEAVE_GRACE 判断）
-        let mut leave_since: Option<Instant> = None;
-
-        loop {
-            std::thread::sleep(POLL_INTERVAL);
-            let state = app.state::<AppState>();
-
-            // 只复制需要的字段，尽快释放锁
-            let (visible, rect, wake_key, hover) = {
-                let st = lock(&state.fx.st);
-                (st.visible, st.rect, st.wake_key, st.hover)
-            };
-            let Some(rect) = rect else { continue };
-            if !visible {
-                leave_since = None;
-                continue;
-            }
-            let Some((cx, cy)) = cursor_pos() else { continue };
-
-            let inside = cx >= rect.x
-                && cx < rect.x + rect.width as i32
-                && cy >= rect.y
-                && cy < rect.y + rect.height as i32;
-
-            if inside {
-                leave_since = None;
-                // 鼠标在窗口上 + 按住唤醒键 → 进入悬停编辑
-                if !hover && is_key_down(wake_key) {
-                    state.fx.set_hover(&app, true);
-                }
-            } else if hover {
-                // 鼠标离开超过宽限时间 → 退出悬停编辑
-                let since = *leave_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= LEAVE_GRACE {
-                    leave_since = None;
-                    state.fx.set_hover(&app, false);
-                }
+/// 找到当前鼠标所在的显示器；取不到时回退到主显示器。
+fn active_monitor(window: &WebviewWindow) -> Option<tauri::Monitor> {
+    if let Some((cx, cy)) = cursor_pos() {
+        if let Ok(monitors) = window.available_monitors() {
+            if let Some(m) = monitors.into_iter().find(|m| {
+                let p = m.position();
+                let s = m.size();
+                cx >= p.x && cx < p.x + s.width as i32 && cy >= p.y && cy < p.y + s.height as i32
+            }) {
+                return Some(m);
             }
         }
-    });
+    }
+    window.primary_monitor().ok().flatten()
 }
 
 /// 读取全局鼠标位置（物理像素）。
@@ -289,18 +171,4 @@ fn cursor_pos() -> Option<(i32, i32)> {
     // SAFETY: GetCursorPos 只往传入的 POINT 里写数据，指针来自栈上的有效变量
     let ok = unsafe { GetCursorPos(&mut p) };
     (ok != 0).then_some((p.x, p.y))
-}
-
-/// 判断唤醒键当前是否按下。
-fn is_key_down(key: WakeKey) -> bool {
-    let vk = match key {
-        WakeKey::Ctrl => VK_CONTROL,
-        WakeKey::Alt => VK_MENU,
-        WakeKey::Shift => VK_SHIFT,
-        WakeKey::None => return false,
-    };
-    // SAFETY: GetAsyncKeyState 是只读查询，没有指针参数
-    let state = unsafe { GetAsyncKeyState(vk as i32) };
-    // 最高位为 1 表示按键当前处于按下状态
-    (state as u16 & 0x8000) != 0
 }
